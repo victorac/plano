@@ -1,4 +1,4 @@
-export type Kind = "source" | "sql" | "python" | "view";
+export type Kind = "source" | "sql" | "python" | "chart" | "export";
 export type State = "new" | "stale" | "fresh" | "error";
 
 export interface PNode {
@@ -84,10 +84,10 @@ export interface FileEntry {
   size: number | null;
 }
 
-export interface LibraryStep {
+export interface Template {
   id: string;
   name: string;
-  kind: "sql" | "python";
+  kind: Kind;
   doc: string;
   params: { name: string; description: string; default: string | null }[];
   used_by: string[];
@@ -192,11 +192,11 @@ export async function stream(url: string, body: unknown, onEvent: (e: any) => vo
   }
 }
 
-export const KIND_LABEL: Record<Kind, string> = { source: "Source", sql: "SQL", python: "Python", view: "Chart" };
+export const KIND_LABEL: Record<Kind, string> = { source: "Source", sql: "SQL", python: "Python", chart: "Chart", export: "Export" };
 export const STATE_LABEL: Record<State, string> = { new: "not run yet", stale: "needs run", fresh: "up to date", error: "problem" };
 
 export function nodeTitle(n: { name: string; doc?: string; kind?: Kind; config?: any }) {
-  if (n.kind === "view" && n.config?.title) return n.config.title as string;
+  if (n.kind === "chart" && n.config?.title) return n.config.title as string;
   return n.name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 }
 
@@ -214,4 +214,27 @@ export function timeAgo(d: string | number) {
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
   return `${Math.floor(s / 86400)} d ago`;
+}
+
+export interface HomeProject {
+  path: string;
+  name: string;
+  opened: number;
+  exists: boolean;
+  nodes?: number;
+  kinds?: Partial<Record<Kind, number>>;
+  description?: string;
+  branch?: string;
+  changes?: number;
+  remote?: string | null;
+}
+
+/** Ask the browser to save a server file. */
+export function download(url: string) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }

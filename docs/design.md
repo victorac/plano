@@ -89,7 +89,7 @@ my-project/
     clean_sales.sql     # DuckDB SQL
     forecast.py         # Python (pandas/polars, any library)
     export_report.py    # write-back step
-  views/
+  charts/
     overview.yaml       # charts and tables over lake tables
   plano.canvas.json     # canvas layout: node positions, groups, notes
   pyproject.toml        # step dependencies (uv)
@@ -108,7 +108,7 @@ that Git, code review and the LLM all work on plain text:
 | Source | `sources/<name>.yaml` | Points at an Excel file, a CSV, a Sheet, a bucket or a database |
 | SQL | `steps/<name>.sql` | A DuckDB transform; produces one table |
 | Python | `steps/<name>.py` | Anything else (ML, optimisation, API calls); produces one or more tables |
-| View | `views/<name>.yaml` | A chart, KPI or table built from lake tables |
+| Chart | `charts/<name>.yaml` | A chart, KPI or table built from lake tables |
 | Export | `steps/<name>.py` (kind: export) | Writes back to Excel or Sheets |
 
 - **Edges are data dependencies.** Each file declares its inputs and
@@ -245,7 +245,7 @@ half-written state.
 
 ## 8. The UI
 
-- **Canvas (home).** Nodes for sources, steps, tables and views.
+- **Canvas (home).** Nodes for sources, steps, tables and charts.
   Each node shows status, freshness and row counts. LLM proposals are
   highlighted, and clicking a node opens its code, its output preview and
   its last run log.
@@ -253,7 +253,7 @@ half-written state.
   its diff and nodes.
 - **Table explorer.** Browse lake tables, filter, and query them ad hoc with
   DuckDB.
-- **Views.** Dashboards built from `views/*.yaml`, drawn with Observable
+- **Charts.** Dashboards built from `charts/*.yaml`, drawn with Observable
   Plot. This reuses the demos' charts (fan chart, KPIs, sortable tables).
 - **History.** Git commits and runs side by side: which commit produced
   which table.

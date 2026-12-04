@@ -1,15 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
-import { api, nodeTitle, q, timeAgo, type ChangeItem, type Changes, type Commit, type LibraryStep, type ProjectData } from "./api";
+import { renameNode, RunButton } from "./actions";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, nodeTitle, q, timeAgo, type ChangeItem, type Changes, type Commit, type HomeProject, type Kind, type ProjectData, type Template } from "./api";
 import { CodeEditor, Diff } from "./code";
-import { CodeSection, openInEditor, RunLog, runNodes, useFile } from "./Inspector";
-import { DataTable, ViewChart } from "./table";
-import { Empty, Icon, KindTag, Section, StatePill, useApp } from "./ui";
+import { ChartSettings, CodeSection, ExportSettings, openInEditor, RunLog, runNodes, useFile } from "./Inspector";
+import { DataTable, DownloadMenu, downloadChart, ViewChart } from "./table";
+import { Empty, Icon, IconButton, KindTag, Section, StatePill, useApp } from "./ui";
 
 function PageHead({ back = "#/", title, children }: { back?: string; title: React.ReactNode; children?: React.ReactNode }) {
   return (
     <div className="page-head">
-      <a className="ibtn" href={back} aria-label="Back to canvas" title="Back to canvas">
-        <Icon name="back" />
+      <a className="btn" href={back} title="Back to the canvas">
+        <Icon name="back" size={14} /> Canvas
       </a>
       <div className="grow page-title">{title}</div>
       {children}
@@ -21,6 +22,7 @@ function PageHead({ back = "#/", title, children }: { back?: string; title: Reac
 
 export function NodePage({ id, project }: { id: string; project: ProjectData }) {
   const app = useApp();
+  const chartBox = useRef<HTMLDivElement>(null);
   const node = project.nodes.find((n) => n.id === id);
   if (!node)
     return (
@@ -29,59 +31,94 @@ export function NodePage({ id, project }: { id: string; project: ProjectData }) 
         <Empty>This node no longer exists.</Empty>
       </div>
     );
-  const full = app.detail === "full";
-  const version = JSON.stringify(node.rows) + node.state;
+  const version = JSON.stringify(node.rows) + node.state + JSON.stringify(node.config);
+  const sec = (k: string) => `${node.id}:page:${k}`;
+  const src = node.kind === "chart" ? node.config?.table : null;
+  const srcRows = src ? JSON.stringify(project.nodes.find((n) => n.outputs.includes(src))?.rows) : "";
   return (
     <div className="page">
       <PageHead
         title={
           <div className="row gap-s">
             <KindTag kind={node.kind} />
-            <h1>{nodeTitle(node)}</h1>
+            <h1>
+              <button className="title-btn" title="Rename" onClick={() => renameNode(node, project, app).then((nid) => nid && app.go(`#/node/${q(nid)}`))}>
+                {nodeTitle(node)} <Icon name="edit" size={14} className="title-edit" />
+              </button>
+            </h1>
+            <span className="muted small mono">{node.id}</span>
             <StatePill state={node.state} />
-            {full && <span className="muted small mono">{node.id}</span>}
           </div>
         }
       >
-        {node.kind !== "view" && (
-          <button className="btn primary" disabled={project.running} onClick={() => runNodes([node.id], {}, app)}>
-            <Icon name="play" size={12} /> Run
-          </button>
-        )}
-        <button className="btn ghost" onClick={() => openInEditor(node.id, app.toast)}>
+        <button className="btn" onClick={() => openInEditor(node.id, app.toast)}>
           <Icon name="external" size={14} /> Open in editor
         </button>
-        <button className="btn ghost" onClick={() => app.openAssistant(`About ${node.name}: `, [node.id])}>
+        <button className="btn" onClick={() => app.openAssistant(`About ${node.name}: `, [node.id])}>
           <Icon name="spark" size={14} /> Ask
         </button>
+        <RunButton node={node} project={project} />
       </PageHead>
-      <div className="page-body">
+      <div className="page-body node-body">
         {node.doc && node.doc !== nodeTitle(node) && <p className="doc">{node.doc}</p>}
         {node.problems.map((p) => (
           <div key={p} className="alert">
             {p}
           </div>
         ))}
-        {node.kind === "view" ? (
-          <Section id="p-chart" title="Chart" defaultOpen>
-            <div className="pad">
-              <ViewChart name={node.name} height={420} version={version} />
-            </div>
+        {node.kind === "chart" && (
+          <div className="chart-page">
+            <Section
+              id={sec("chart")}
+              title="Chart"
+              defaultOpen
+              actions={
+                <>
+                  <button className="btn ghost sm" onClick={() => downloadChart(chartBox.current, node.name, "png")}>
+                    PNG
+                  </button>
+                  <button className="btn ghost sm" onClick={() => downloadChart(chartBox.current, node.name, "svg")}>
+                    SVG
+                  </button>
+                  {src && <DownloadMenu table={src} />}
+                </>
+              }
+            >
+              <div className="pad" ref={chartBox}>
+                <ViewChart name={node.name} height={460} version={version + srcRows} />
+              </div>
+            </Section>
+            <Section id={sec("settings")} title="Chart settings" defaultOpen>
+              <ChartSettings node={node} project={project} />
+            </Section>
+          </div>
+        )}
+        {node.kind === "export" && (
+          <Section id={sec("settings")} title="Export settings" defaultOpen>
+            <ExportSettings node={node} project={project} />
           </Section>
-        ) : (
-          node.outputs.map((t) => (
-            <Section key={t} id="p-output" title={node.outputs.length > 1 ? `Output · ${t}` : "Output"} defaultOpen meta={node.rows[t] !== undefined ? `${node.rows[t].toLocaleString("en-US")} rows` : "not built"}>
+        )}
+        {(node.kind === "export" ? node.inputs : node.kind === "chart" ? [] : node.outputs).map((t) => {
+          const rows = project.nodes.find((n) => n.outputs.includes(t))?.rows[t];
+          return (
+            <Section
+              key={t}
+              className="out"
+              id={sec("output")}
+              title={node.kind === "export" ? "What gets exported" : node.outputs.length > 1 ? `Output · ${t}` : "Output"}
+              defaultOpen
+              meta={rows !== undefined ? `${rows.toLocaleString("en-US")} rows` : "not built"}
+              actions={rows !== undefined ? <DownloadMenu table={t} /> : undefined}
+            >
               <DataTable name={t} version={version} full pageSize={25} />
             </Section>
-          ))
-        )}
-        {full && (
-          <Section id="p-code" title={node.kind === "source" || node.kind === "view" ? "Settings" : "Code"} defaultOpen meta={node.id.split("/").pop()}>
-            <CodeSection node={node} project={project} full />
-          </Section>
-        )}
-        {full && node.kind !== "view" && (
-          <Section id="p-log" title="Run log">
+          );
+        })}
+        <Section className="code" id={sec("code")} title={node.kind === "sql" || node.kind === "python" ? "Code" : "File"} defaultOpen={node.kind === "sql" || node.kind === "python"} meta={node.id.split("/").pop()}>
+          <CodeSection node={node} full />
+        </Section>
+        {node.kind !== "chart" && (
+          <Section id={sec("log")} title="Run log">
             <RunLog node={node} />
           </Section>
         )}
@@ -195,17 +232,17 @@ function ChangeDetail({ item, project }: { item: ChangeItem; project: ProjectDat
       </div>
       <p>{item.summary}</p>
       {item.by_assistant && <div className="muted small">Written by the assistant, accepted by you.</div>}
-      {app.detail === "full" && d && (
+      {d && (
         <Section id="ch-diff" title="Code changes" defaultOpen meta={`+${d.added} −${d.removed}`}>
           {d.lines.length ? <Diff path={item.path} lines={d.lines} /> : <div className="muted pad">No text changes (binary or empty file).</div>}
         </Section>
       )}
-      {node && node.kind !== "view" && node.outputs[0] && (
+      {node && node.kind !== "chart" && node.outputs[0] && (
         <Section id="ch-out" title="Output now" defaultOpen meta={node.rows[node.outputs[0]] !== undefined ? `${node.rows[node.outputs[0]].toLocaleString("en-US")} rows` : "not built"}>
           <DataTable name={node.outputs[0]} version={JSON.stringify(node.rows) + node.state} pageSize={5} />
         </Section>
       )}
-      {node && node.kind === "view" && (
+      {node && node.kind === "chart" && (
         <Section id="ch-chart" title="Chart now" defaultOpen>
           <div className="pad">
             <ViewChart name={node.name} height={220} />
@@ -410,102 +447,126 @@ export function ChangesPage({ project }: { project: ProjectData }) {
   );
 }
 
-// ---------------------------------------------------------------- step library
 
-export function LibraryPage({ project, query }: { project: ProjectData; query: URLSearchParams }) {
+// ---------------------------------------------------------------- templates
+
+const KIND_WORDS: Record<string, string> = { source: "Sources", sql: "SQL", python: "Python", chart: "Charts", export: "Exports" };
+
+export function TemplatesPage({ project, query }: { project: ProjectData; query: URLSearchParams }) {
   const app = useApp();
-  const [steps, setSteps] = useState<LibraryStep[] | null>(null);
-  const [sel, setSel] = useState<string | null>(query.get("step"));
+  const [tpls, setTpls] = useState<Template[] | null>(null);
+  const [sel, setSel] = useState<string | null>(query.get("t"));
   const [vals, setVals] = useState<Record<string, string>>({});
   const [name, setName] = useState("");
   const input = query.get("input");
   useEffect(() => {
-    api.get<LibraryStep[]>("/api/library").then((s) => {
-      setSteps(s);
-      setSel((x) => x ?? s[0]?.id ?? null);
+    api.get<Template[]>("/api/templates").then((s) => {
+      setTpls(s);
+      setSel((x) => (x && s.some((t) => t.id === x) ? x : (s[0]?.id ?? null)));
     });
-  }, [project.nodes.length]);
-  const step = steps?.find((s) => s.id === sel);
-  const tpl = useFile(step?.id ?? null);
+  }, [project.nodes.length, (project.git.changed ?? []).join()]);
   useEffect(() => {
-    if (!step) return;
+    if (query.get("t")) setSel(query.get("t"));
+  }, [query.get("t")]);
+  const tpl = tpls?.find((s) => s.id === sel);
+  const file = useFile(tpl?.id ?? null);
+  useEffect(() => {
+    if (!tpl) return;
     const v: Record<string, string> = {};
-    for (const p of step.params) v[p.name] = p.default ?? "";
-    const tableParam = step.params.find((p) => /^(table|input|source)$/.test(p.name));
+    for (const p of tpl.params) v[p.name] = p.default ?? "";
+    const tableParam = tpl.params.find((p) => /^(table|input|source)$/.test(p.name));
     if (input && tableParam) v[tableParam.name] = input;
     setVals(v);
-    setName(step.name + (input ? `_${input}` : ""));
-  }, [step?.id, input]);
+    setName(tpl.name + (input ? `_${input}` : ""));
+  }, [tpl?.id, input]);
 
   async function use(copy: boolean) {
     try {
-      const r = await api.post<{ id: string }>("/api/library/use", { step: step!.id, name, params: vals, copy });
+      const r = await api.post<{ id: string }>("/api/templates/use", { template: tpl!.id, name, params: vals, copy });
       app.refresh();
-      app.toast(copy ? "Added as an independent copy" : "Added. It follows changes to the library step.");
+      app.toast(copy ? "Added as an independent copy" : "Added. It follows later changes to the template.");
       app.go(`#/?node=${q(r.id)}`);
     } catch (e) {
       app.toast(String(e));
     }
   }
   const tables = project.nodes.flatMap((n) => n.outputs);
+  const groups = Object.entries(
+    (tpls ?? []).reduce<Record<string, Template[]>>((g, t) => ((g[t.kind] ??= []).push(t), g), {}),
+  );
   return (
     <div className="page">
-      <PageHead title={<h1>Step library</h1>}>
-        <span className="muted small">Reusable steps for this project, in library/</span>
+      <PageHead title={<h1>Templates</h1>}>
+        <span className="muted small">Reusable nodes of any kind, kept in templates/</span>
       </PageHead>
-      {steps && !steps.length ? (
+      {tpls && !tpls.length ? (
         <div className="page-body">
           <Empty>
-            No library steps yet. Open a SQL or Python node, then <b>⋯ → Save as a library step</b>.
+            No templates yet. Open any node (a source, a step, a chart or an export), then <b>⋯ → Save as a template</b>. Its input table becomes a parameter you fill in each
+            time you use it.
           </Empty>
         </div>
       ) : (
         <div className="lib-grid">
           <div className="lib-cards">
-            {steps?.map((s) => (
-              <button key={s.id} className={`lib-card ${s.id === sel ? "on" : ""}`} onClick={() => setSel(s.id)}>
-                <div className="row gap-s">
-                  <span className={`kindtag k-${s.kind} sm`}>{s.kind === "sql" ? "SQL" : "PY"}</span>
-                  <b>{s.name.replace(/_/g, " ")}</b>
+            {groups.map(([kind, ts]) => (
+              <div key={kind} className="lib-group">
+                <div className="pane-h">
+                  <span>{KIND_WORDS[kind] ?? kind}</span>
                 </div>
-                <div className="muted small">{s.doc}</div>
-                <div className="muted small">
-                  {s.params.length} parameter{s.params.length === 1 ? "" : "s"} · used by {s.used_by.length}
-                </div>
-              </button>
+                {ts.map((s) => (
+                  <button key={s.id} className={`lib-card ${s.id === sel ? "on" : ""}`} onClick={() => setSel(s.id)}>
+                    <div className="row gap-s">
+                      <KindTag kind={s.kind as Kind} small />
+                      <b>{s.name.replace(/_/g, " ")}</b>
+                    </div>
+                    {s.doc && <div className="muted small">{s.doc}</div>}
+                    <div className="muted small">
+                      {s.params.length} parameter{s.params.length === 1 ? "" : "s"} · used by {s.used_by.length}
+                    </div>
+                  </button>
+                ))}
+              </div>
             ))}
           </div>
-          {step && (
+          {tpl && (
             <div className="lib-detail">
-              <h2>{step.name.replace(/_/g, " ")}</h2>
-              {step.doc && <p>{step.doc}</p>}
-              {step.used_by.length > 0 && (
+              <div className="row gap-s">
+                <KindTag kind={tpl.kind as Kind} />
+                <h2 className="grow">{tpl.name.replace(/_/g, " ")}</h2>
+                <a className="btn ghost" href={`#/file/${q(tpl.id)}`}>
+                  <Icon name="edit" size={14} /> Edit template
+                </a>
+              </div>
+              {tpl.doc && <p>{tpl.doc}</p>}
+              {tpl.used_by.length > 0 && (
                 <div className="muted small">
                   Used by{" "}
-                  {step.used_by.map((u, i) => (
+                  {tpl.used_by.map((u, i) => (
                     <span key={u}>
                       {i ? ", " : ""}
-                      <a href={`#/node/${q(u)}`}>{u.split("/").pop()}</a>
+                      <a href={`#/?node=${q(u)}`}>{u.split("/").pop()}</a>
                     </span>
                   ))}
-                  . Editing the step updates them all.
+                  . Editing the template updates them all.
                 </div>
               )}
               <div className="card pad mt">
+                <h3 className="mb">Add it to the canvas</h3>
                 <label className="field">
                   <span>Node name</span>
                   <input value={name} onChange={(e) => setName(e.target.value)} />
                 </label>
-                {step.params.map((p) => (
+                {tpl.params.map((p) => (
                   <label key={p.name} className="field">
                     <span>
                       {p.name}
                       {p.description && <span className="muted"> · {p.description}</span>}
                     </span>
-                    <input list={/table|input|source/.test(p.name) ? "lib-tables" : undefined} value={vals[p.name] ?? ""} placeholder={p.default ?? ""} onChange={(e) => setVals({ ...vals, [p.name]: e.target.value })} />
+                    <input list={/table|input|source/.test(p.name) ? "tpl-tables" : undefined} value={vals[p.name] ?? ""} placeholder={p.default ?? ""} onChange={(e) => setVals({ ...vals, [p.name]: e.target.value })} />
                   </label>
                 ))}
-                <datalist id="lib-tables">
+                <datalist id="tpl-tables">
                   {tables.map((t) => (
                     <option key={t} value={t} />
                   ))}
@@ -514,24 +575,204 @@ export function LibraryPage({ project, query }: { project: ProjectData; query: U
                   <button className="btn primary" disabled={!name.trim()} onClick={() => use(false)}>
                     Add to canvas
                   </button>
-                  <button className="btn" disabled={!name.trim()} onClick={() => use(true)} title="Paste the code with these values; later library edits won't affect it">
+                  <button className="btn" disabled={!name.trim()} onClick={() => use(true)} title="Paste a filled-in copy; later template edits won't change it">
                     Add as a copy
                   </button>
-                  <span className="grow" />
-                  <a className="btn ghost" href={`#/file/${q(step.id)}`}>
-                    <Icon name="edit" size={14} /> Edit step
-                  </a>
                 </div>
               </div>
-              {app.detail === "full" && tpl.text !== null && (
-                <Section id="lib-tpl" title="Template" defaultOpen meta={step.id}>
-                  <CodeEditor path={step.id} value={tpl.text} maxHeight="420px" />
+              {file.text !== null && (
+                <Section id={`tpl:${tpl.id}`} title="Template" defaultOpen meta={tpl.id}>
+                  <CodeEditor path={tpl.id} value={file.text} maxHeight="420px" />
                 </Section>
               )}
             </div>
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- home: the project list
+
+export function HomePage({ current, onOpened }: { current: string | null; onOpened: () => void }) {
+  const [data, setData] = useState<{ projects: HomeProject[]; folder: string } | null>(null);
+  const [mode, setMode] = useState<null | "new" | "clone" | "open">(null);
+  const [name, setName] = useState("");
+  const [example, setExample] = useState("");
+  const [url, setUrl] = useState("");
+  const [folder, setFolder] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [menu, setMenu] = useState<string | null>(null);
+  const load = () => api.get<any>("/api/home").then(setData);
+  useEffect(() => {
+    load();
+  }, []);
+
+  async function act(url_: string, body: any) {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api.post(url_, body);
+      onOpened();
+    } catch (e) {
+      setErr(String(e).replace(/^Error: (\w+Error: )?/, ""));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const slug = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  return (
+    <div className="home">
+      <div className="home-inner">
+        <div className="home-head">
+          <h1>Projects</h1>
+          <span className="grow" />
+          <button className={`btn ${mode === "open" ? "on" : ""}`} onClick={() => setMode(mode === "open" ? null : "open")}>
+            <Icon name="folder" size={14} /> Open folder
+          </button>
+          <button className={`btn ${mode === "clone" ? "on" : ""}`} onClick={() => setMode(mode === "clone" ? null : "clone")}>
+            <Icon name="download" size={14} /> Clone from Git
+          </button>
+          <button className="btn primary" onClick={() => setMode(mode === "new" ? null : "new")}>
+            <Icon name="plus" size={14} /> New project
+          </button>
+        </div>
+
+        {mode && (
+          <form
+            className="card pad home-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (mode === "new") act("/api/home/create", { name, example: example || null, folder: folder || null });
+              if (mode === "clone") act("/api/home/clone", { url, folder: folder || null });
+              if (mode === "open") act("/api/home/open", { path: folder });
+            }}
+          >
+            {mode === "new" && (
+              <>
+                <h2>New project</h2>
+                <label className="field">
+                  <span>Name</span>
+                  <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Store sales" />
+                </label>
+                <div className="field">
+                  <span>Start from</span>
+                  <div className="seg" role="radiogroup" aria-label="Start from">
+                    {[
+                      ["", "Empty project"],
+                      ["retail", "Retail example"],
+                    ].map(([v, l]) => (
+                      <button type="button" key={v} role="radio" aria-checked={example === v} className={example === v ? "on" : ""} onClick={() => setExample(v)}>
+                        {l}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <label className="field">
+                  <span>Folder</span>
+                  <input className="mono" value={folder} onChange={(e) => setFolder(e.target.value)} placeholder={`${data?.folder ?? "~/Plano"}/${slug || "name"}`} />
+                </label>
+              </>
+            )}
+            {mode === "clone" && (
+              <>
+                <h2>Clone a project from Git</h2>
+                <label className="field">
+                  <span>Repository URL</span>
+                  <input autoFocus className="mono" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://github.com/you/project.git" />
+                </label>
+                <label className="field">
+                  <span>Folder (optional)</span>
+                  <input className="mono" value={folder} onChange={(e) => setFolder(e.target.value)} placeholder={`${data?.folder ?? "~/Plano"}/<repository name>`} />
+                </label>
+                <div className="muted small">Uses your own Git credentials, as `git clone` would.</div>
+              </>
+            )}
+            {mode === "open" && (
+              <>
+                <h2>Open a project folder</h2>
+                <label className="field">
+                  <span>Folder with a plano.yaml</span>
+                  <input autoFocus className="mono" value={folder} onChange={(e) => setFolder(e.target.value)} placeholder="~/work/my-project" />
+                </label>
+              </>
+            )}
+            {err && <div className="alert">{err}</div>}
+            <div className="row gap-s mt">
+              <button className="btn primary" disabled={busy || (mode === "new" ? !name.trim() : mode === "clone" ? !url.trim() : !folder.trim())}>
+                {busy ? "Working…" : mode === "new" ? "Create" : mode === "clone" ? "Clone" : "Open"}
+              </button>
+              <button type="button" className="btn ghost" onClick={() => (setMode(null), setErr(null))}>
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
+
+        {!data ? (
+          <div className="muted pad">Loading…</div>
+        ) : !data.projects.length ? (
+          <Empty>No projects yet. Create one, start from the retail example, or clone one from Git.</Empty>
+        ) : (
+          <div className="proj-grid">
+            {data.projects.map((p) => (
+              <div key={p.path} className={`proj-card ${p.exists ? "" : "gone"} ${current === p.path ? "current" : ""}`}>
+                <button className="proj-open" disabled={!p.exists || busy} onClick={() => act("/api/home/open", { path: p.path })}>
+                  <div className="row gap-s">
+                    <b className="grow">{p.name}</b>
+                    {current === p.path && <span className="pill s-running">open</span>}
+                  </div>
+                  {p.description && <div className="small">{p.description}</div>}
+                  <div className="muted small mono ellipsis">{p.path.replace(/^\/Users\/[^/]+/, "~")}</div>
+                  {p.exists ? (
+                    <div className="kinds">
+                      {Object.entries(p.kinds ?? {}).map(([k, n]) => (
+                        <span key={k} className="kind-count">
+                          <span className={`fdot k-${k}`} /> {n} {KIND_WORDS[k]?.toLowerCase() ?? k}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="err small">Folder not found</div>
+                  )}
+                  <div className="muted small row gap-s">
+                    {p.branch && (
+                      <span>
+                        <Icon name="branch" size={12} /> {p.branch}
+                      </span>
+                    )}
+                    {!!p.changes && <span>· {p.changes} unsaved change{p.changes > 1 ? "s" : ""}</span>}
+                    {p.remote && <span className="ellipsis">· {p.remote.replace(/^https:\/\/|\.git$/g, "")}</span>}
+                    <span className="grow right">opened {timeAgo(p.opened)}</span>
+                  </div>
+                </button>
+                <div className="rel proj-more">
+                  <IconButton icon="more" label={`More for ${p.name}`} onClick={() => setMenu(p.path)} />
+                  {menu === p.path && (
+                    <>
+                      <div className="menu-bg" onClick={() => setMenu(null)} />
+                      <div role="menu" className="menu right">
+                        <button role="menuitem" onClick={() => (navigator.clipboard?.writeText(p.path), setMenu(null))}>
+                          <Icon name="file" /> Copy folder path
+                        </button>
+                        <button
+                          role="menuitem"
+                          className="danger"
+                          onClick={() => api.post("/api/home/forget", { path: p.path }).then(() => (setMenu(null), load()))}
+                        >
+                          <Icon name="close" /> Remove from list (keeps the folder)
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

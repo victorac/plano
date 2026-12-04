@@ -11,8 +11,8 @@ function toolLabel(e: ChatEvent) {
       return "Listed the tables";
     case "list_files":
       return "Listed the project files";
-    case "list_library":
-      return "Checked the step library";
+    case "list_templates":
+      return "Checked the templates";
     case "read_file":
       return `Read ${i.path}`;
     case "inspect_file":
@@ -43,7 +43,7 @@ function group(events: ChatEvent[]): Turn[] {
   return turns;
 }
 
-function Steps({ steps, busy, full }: { steps: ChatEvent[]; busy: boolean; full: boolean }) {
+function Steps({ steps, busy }: { steps: ChatEvent[]; busy: boolean }) {
   const [open, setOpen] = useState(false);
   if (!steps.length) return null;
   const tries = steps.filter((s) => s.type === "try");
@@ -63,7 +63,7 @@ function Steps({ steps, busy, full }: { steps: ChatEvent[]; busy: boolean; full:
                 {s.ok ? "✓ ran without errors" : "✗ " + (s.error ?? "failed").split("\n").filter(Boolean).pop()}
               </li>
             ) : (
-              <li key={i} className={s.error ? "bad" : ""} title={full ? JSON.stringify(s.input, null, 1) : undefined}>
+              <li key={i} className={s.error ? "bad" : ""} title={JSON.stringify(s.input, null, 1)}>
                 {toolLabel(s)}
                 {s.error ? ` — ${s.error}` : ""}
               </li>
@@ -81,12 +81,14 @@ export function Assistant({
   context,
   onClose,
   selected,
+  inCanvas,
 }: {
   project: ProjectData;
   prefill: string;
   context: string[];
   onClose: () => void;
   selected: string | null;
+  inCanvas?: boolean;
 }) {
   const app = useApp();
   const [events, setEvents] = useState<ChatEvent[]>([]);
@@ -137,7 +139,7 @@ export function Assistant({
   };
   const model = project.llm.model ?? "default model";
   return (
-    <section className="assistant" aria-label="Assistant">
+    <section className={`assistant ${inCanvas ? "in-canvas" : ""}`} aria-label="Assistant" onKeyDown={(e) => e.key === "Escape" && onClose()}>
       <header>
         <Icon name="spark" />
         <b className="grow">Assistant</b>
@@ -145,7 +147,7 @@ export function Assistant({
           {model}
         </span>
         <IconButton icon="edit" label="New conversation" disabled={busy} onClick={() => api.del("/api/chat").then(() => setEvents([]))} />
-        <IconButton icon="close" label="Close" onClick={onClose} />
+        <IconButton icon="down" label="Hide (Esc)" onClick={onClose} />
       </header>
       <div className="chat-log">
         {!events.length && (
@@ -168,7 +170,7 @@ export function Assistant({
                 {t.user.context?.length ? <div className="ctx small">about {t.user.context.map(nodeName).join(", ")}</div> : null}
               </div>
             )}
-            <Steps steps={t.steps} busy={busy && i === turns.length - 1} full={app.detail === "full"} />
+            <Steps steps={t.steps} busy={busy && i === turns.length - 1} />
             {t.items.map((e, j) => {
               if (e.type === "assistant") return <div key={j} className="msg assistant">{e.text}</div>;
               if (e.type === "error") return <div key={j} className="msg error">{e.text}</div>;
@@ -178,7 +180,7 @@ export function Assistant({
                   <div key={j} className={`proposal-card ${pending ? "" : "done"}`}>
                     <div className="eyebrow">{pending ? "Proposal · waiting for you" : "Proposal · handled"}</div>
                     <div className="title">{e.message}</div>
-                    {app.detail === "full" && <div className="mono small muted">{e.files?.join("\n")}</div>}
+                    <div className="mono small muted">{e.files?.join(", ")}</div>
                     {pending && (
                       <div className="row gap-s mt">
                         <button className="btn primary" onClick={() => api.post(`/api/proposals/${e.id}/accept`).then(app.refresh, (x) => app.toast(String(x)))}>

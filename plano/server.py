@@ -9,21 +9,47 @@ import threading
 from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import changes, gitutil, proposals, runner
+from . import changes, gitutil, home, proposals, runner
 from .agent import Agent
 from .data import Tables
 from .lake import Lake
-from .project import LIBRARY, Project, edit_inputs_any, is_node_path, library_params, parse_node
+from .project import (KIND_DIR, KIND_EXT, TEMPLATES, YAML_KINDS, Project, edit_inputs_any, is_node_path,
+                      library_params, parse_node, rename_node, render, template_kind)
 
 WEB_DIST = Path(__file__).with_name("web_dist")
+
+AGGS = ("sum", "avg", "count", "min", "max", "median")
+
+
+def chart_agg(cfg: dict) -> str | None:
+    a = cfg.get("agg") or ("sum" if cfg.get("sum") else None)
+    return a if a in AGGS else None
+
+
+def clean_chart(cfg: dict) -> dict:
+    """Keep only the settings that mean something for the chart's type, in a stable order."""
+    mark = cfg.get("mark", "table")
+    keep = ["title", "description", "table", "mark"]
+    if mark == "table":
+        keep += ["limit"]
+    else:
+        keep += ["x", "y", "agg", "color", "fx"] + (["sort"] if mark == "bar" else [])
+    out = {k: cfg[k] for k in keep if k in cfg}
+    if mark != "table" and "agg" not in out and cfg.get("sum"):
+        out["agg"] = "sum"
+    if out.get("agg") not in AGGS:
+        out.pop("agg", None)
+    return out
+
 
 NEW_NODE = {
     "sql": "-- {doc}\n-- inputs: {inputs}\n-- output: {name}\nselect *\nfrom {first}\n",
     "python": '"""{doc}"""\n\ninputs = {inputs_list}\noutputs = ["{name}"]\n\n\ndef run(ctx):\n    df = ctx.read("{first}")\n    return df\n',
-    "view": "title: {doc}\ntable: {first}\nmark: table\n",
+    "chart": "title: {doc}\ntable: {first}\nmark: table\n",
+    "export": "description: {doc}\ntable: {first}\nformat: xlsx\npath: output/{name}.xlsx\n",
     "source": "description: {doc}\nkind: excel\npath: data/{name}.xlsx\nsheet: 0\nheader_row: 1\n",
 }
 
@@ -36,16 +62,37 @@ class RunState:
         self.last: dict | None = None
 
 
-def create_app(root: Path, provider=None) -> FastAPI:
-    root = Path(root).resolve()
+class ProjectCtx:
+    """What the server keeps per open project: its run, assistant and chat lock."""
+    def __init__(self, root: Path, provider):
+        self.root = root
+        self.state = RunState()
+        self.chat_lock = threading.Lock()
+        self.agent = Agent(lambda: Project(root), provider)
+
+
+def create_app(root: Path | None = None, provider=None) -> FastAPI:
+    """The app for one project (root), or the home page (root None) from which projects are opened."""
     app = FastAPI(title="Plano", docs_url="/api/docs", openapi_url="/api/openapi.json")
-    state = RunState()
+    ctxs: dict[str, ProjectCtx] = {}
+    current: dict = {"ctx": None}
+
+    def switch(r: Path) -> ProjectCtx:
+        r = Path(r).resolve()
+        Project(r)  # must be a project
+        current["ctx"] = ctxs.setdefault(str(r), ProjectCtx(r, provider))
+        return current["ctx"]
+
+    if root is not None:
+        switch(root)
+
+    def cur() -> ProjectCtx:
+        if current["ctx"] is None:
+            raise HTTPException(409, "no project is open")
+        return current["ctx"]
 
     def project() -> Project:
-        return Project(root)
-
-    agent = Agent(project, provider)
-    chat_lock = threading.Lock()
+        return Project(cur().root)
 
     @app.middleware("http")
     async def local_only(request, call_next):
@@ -71,6 +118,7 @@ def create_app(root: Path, provider=None) -> FastAPI:
         tables = lake(p).manifest()["tables"]
         problems = p.problems()
         status = runner.node_status(p, tables, problems)
+        state = cur().state
         last = (state.last or {}).get("nodes", {})
         nodes = []
         for n in p.nodes.values():
@@ -125,8 +173,7 @@ def create_app(root: Path, provider=None) -> FastAPI:
         p = project()
         kind, name = body["kind"], body["name"].strip().lower().replace(" ", "_").replace("-", "_")
         inputs = [i for i in body.get("inputs", []) if i]
-        rel = {"sql": f"steps/{name}.sql", "python": f"steps/{name}.py", "view": f"views/{name}.yaml",
-               "source": f"sources/{name}.yaml"}[kind]
+        rel = f"{KIND_DIR[kind]}/{name}{KIND_EXT.get(kind, '.yaml')}"
         if (p.root / rel).exists():
             raise HTTPException(409, f"{rel} already exists")
         text = NEW_NODE[kind].format(doc=body.get("doc") or name.replace("_", " ").capitalize(), name=name,
@@ -135,6 +182,17 @@ def create_app(root: Path, provider=None) -> FastAPI:
         (p.root / rel).parent.mkdir(exist_ok=True)
         (p.root / rel).write_text(text)
         return {"id": rel}
+
+    @app.post("/api/nodes/rename")
+    def rename(body: dict = Body(...)):
+        """Rename a node: {id, name}. Its table and the nodes reading it follow."""
+        p = project()
+        if body["id"] not in p.nodes:
+            raise HTTPException(404, "no such node")
+        try:
+            return {"id": rename_node(p, body["id"], body["name"])}
+        except Exception as e:
+            bad(e)
 
     @app.post("/api/connect")
     def connect(body: dict = Body(...)):
@@ -149,7 +207,7 @@ def create_app(root: Path, provider=None) -> FastAPI:
         except Exception as e:
             bad(e)
 
-    # tables and views
+    # tables and charts
     @app.get("/api/tables/{name}")
     def table(name: str, limit: int = 100):
         try:
@@ -164,19 +222,22 @@ def create_app(root: Path, provider=None) -> FastAPI:
         except Exception as e:
             bad(e)
 
-    @app.get("/api/views/{name}")
-    def view(name: str):
+    @app.get("/api/charts/{name}")
+    def chart(name: str):
         p = project()
-        node = p.nodes.get(f"views/{name}.yaml")
+        node = p.nodes.get(f"charts/{name}.yaml")
         if node is None:
-            raise HTTPException(404, "no such view")
+            raise HTTPException(404, "no such chart")
         cfg = node.config
         t = Tables(lake(p))
         try:
-            if cfg.get("mark", "table") != "table" and cfg.get("sum"):
+            agg = chart_agg(cfg)
+            if cfg.get("mark", "table") != "table" and agg:
                 keys = [k for k in (cfg.get("x"), cfg.get("color"), cfg.get("fx")) if k]
                 k = ", ".join(f'"{c}"' for c in keys)
-                data = t.query(f'select {k}, sum("{cfg["y"]}") as "{cfg["y"]}" from "{cfg["table"]}" group by all order by {k}')
+                y = cfg.get("y") or "count"
+                val = "count(*)" if agg == "count" else f'{agg}("{cfg["y"]}")'
+                data = t.query(f'select {k}, {val} as "{y}" from "{cfg["table"]}" group by all order by {k}')
             else:
                 data = t.query(f'select * from "{cfg["table"]}"', int(cfg.get("limit", 5000)))
         except Exception as e:
@@ -186,6 +247,8 @@ def create_app(root: Path, provider=None) -> FastAPI:
     # runs
     @app.post("/api/run")
     def start_run(body: dict = Body(default={})):
+        ctx = cur()
+        state = ctx.state
         with state.lock:
             if state.active:
                 raise HTTPException(409, "a run is already in progress")
@@ -193,8 +256,10 @@ def create_app(root: Path, provider=None) -> FastAPI:
 
         def work():
             try:
-                state.last = runner.run(project(), lake(), body.get("nodes") or None, bool(body.get("force")),
-                                        on_event=state.events.append, only=bool(body.get("only")))
+                p = Project(ctx.root)
+                state.last = runner.run(p, lake(p), body.get("nodes") or None, bool(body.get("force")),
+                                        on_event=state.events.append, only=bool(body.get("only")),
+                                        downstream=bool(body.get("downstream")))
             except Exception as e:
                 state.events.append({"type": "run_finished", "ok": False, "error": str(e)})
             finally:
@@ -205,6 +270,7 @@ def create_app(root: Path, provider=None) -> FastAPI:
 
     @app.get("/api/run")
     def run_status():
+        state = cur().state
         return {"active": state.active, "events": state.events, "last": state.last}
 
     @app.get("/api/runs")
@@ -220,7 +286,7 @@ def create_app(root: Path, provider=None) -> FastAPI:
 
     @app.get("/api/node-log")
     def node_log(node: str):
-        last = (state.last or {}).get("nodes", {}).get(node)
+        last = (cur().state.last or {}).get("nodes", {}).get(node)
         return last or {}
 
     # proposals
@@ -248,7 +314,8 @@ def create_app(root: Path, provider=None) -> FastAPI:
     # assistant
     @app.get("/api/chat")
     def chat_history():
-        return {"events": agent.transcript, "busy": chat_lock.locked()}
+        ctx = cur()
+        return {"events": ctx.agent.transcript, "busy": ctx.chat_lock.locked()}
 
     @app.post("/api/chat")
     def chat(body: dict = Body(...)):
@@ -256,6 +323,8 @@ def create_app(root: Path, provider=None) -> FastAPI:
         ctx = body.get("context") or []
         if not text:
             raise HTTPException(400, "empty message")
+        pc = cur()
+        agent, chat_lock = pc.agent, pc.chat_lock
         if not chat_lock.acquire(blocking=False):
             raise HTTPException(409, "the assistant is still working")
         q: queue.Queue = queue.Queue()
@@ -278,19 +347,19 @@ def create_app(root: Path, provider=None) -> FastAPI:
 
     @app.delete("/api/chat")
     def chat_reset():
-        agent.reset()
-        agent._provider = provider  # pick up llm settings changes
+        cur().agent.reset()
+        cur().agent._provider = provider  # pick up llm settings changes
         return {"ok": True}
 
     # git
     @app.get("/api/git/log")
     def git_log():
-        return gitutil.log(root)
+        return gitutil.log(project().root)
 
     @app.post("/api/git/commit")
     def git_commit(body: dict = Body(...)):
         try:
-            return {"commit": gitutil.commit(root, body.get("message") or "Update pipeline")}
+            return {"commit": gitutil.commit(project().root, body.get("message") or "Update pipeline")}
         except Exception as e:
             bad(e)
 
@@ -353,30 +422,73 @@ def create_app(root: Path, provider=None) -> FastAPI:
         except KeyError as e:
             bad(e, 404)
 
-    @app.get("/api/library")
-    def library():
-        return project().library()
+    @app.get("/api/tables/{name}/download")
+    def table_download(name: str, format: str = "xlsx"):
+        import tempfile
+        lk = lake()
+        info = lk.manifest()["tables"].get(name)
+        if info is None:
+            raise HTTPException(404, f"no table {name}")
+        if format not in runner.EXPORT_FORMATS:
+            raise HTTPException(400, f"format must be one of {', '.join(runner.EXPORT_FORMATS)}")
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / f"{name}.{format}"
+            runner.write_table_file(lk.read_table(info["key"]), f, format, name)
+            data = f.read_bytes()
+        mime = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "csv": "text/csv", "parquet": "application/vnd.apache.parquet"}[format]
+        return Response(data, media_type=mime, headers={"Content-Disposition": f'attachment; filename="{name}.{format}"'})
 
-    @app.post("/api/library/use")
-    def library_use(body: dict = Body(...)):
-        """Make a node from a library step: {step, name, params, copy}."""
+    @app.get("/api/tables/{name}/columns")
+    def table_columns(name: str):
+        try:
+            return Tables(lake()).page(name, 0, 1)["columns"]
+        except KeyError as e:
+            bad(e, 404)
+
+    @app.put("/api/node-config")
+    def node_config(body: dict = Body(...)):
+        """Replace a source, chart or export node's settings: {id, config}."""
+        import yaml
         p = project()
-        step = p.safe_path(body["step"])
-        name = body["name"].strip().lower().replace(" ", "_").replace("-", "_")
+        node = p.nodes.get(body["id"])
+        if node is None or node.kind not in YAML_KINDS or node.uses:
+            raise HTTPException(400, "only source, chart and export nodes have settings (template nodes: use Parameters)")
+        cfg = {k: v for k, v in (body.get("config") or {}).items() if v not in (None, "", [])}
+        if node.kind == "chart":
+            cfg = clean_chart(cfg)
+        p.safe_path(node.id).write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
+        return {"ok": True}
+
+    @app.get("/api/templates")
+    def templates():
+        return project().templates()
+
+    def _clean(name: str) -> str:
+        return name.strip().lower().replace(" ", "_").replace("-", "_")
+
+    @app.post("/api/templates/use")
+    def template_use(body: dict = Body(...)):
+        """Make a node from a template: {template, name, params, copy, description}."""
+        import yaml
+        p = project()
+        tpl = body["template"]
+        kind = template_kind(tpl)
+        f = p.safe_path(tpl)
+        if kind is None or not f.exists():
+            raise HTTPException(404, "no such template")
+        name = _clean(body["name"])
         params = {k: v for k, v in (body.get("params") or {}).items() if v not in (None, "")}
         if body.get("copy"):
-            from .project import render
-            rel = f"steps/{name}{step.suffix}"
+            rel = f"{KIND_DIR[kind]}/{name}{KIND_EXT.get(kind, '.yaml')}"
             try:
-                text = render(step.read_text(), params)
+                text = render(f.read_text(), params)
             except KeyError as e:
                 bad(e)
         else:
-            rel = f"steps/{name}.yaml"
-            import yaml
-            text = yaml.safe_dump({"description": body.get("description") or None,
-                                   "uses": body["step"], "params": params}, sort_keys=False, allow_unicode=True)
-            text = text.replace("description: null\n", "")
+            rel = f"{KIND_DIR[kind]}/{name}.yaml"
+            text = yaml.safe_dump({"description": body.get("description") or None, "uses": tpl, "params": params},
+                                  sort_keys=False, allow_unicode=True).replace("description: null\n", "")
         if (p.root / rel).exists() or any(n.name == name for n in p.nodes.values()):
             raise HTTPException(409, f"a node named {name} already exists")
         (p.root / rel).parent.mkdir(exist_ok=True)
@@ -385,12 +497,13 @@ def create_app(root: Path, provider=None) -> FastAPI:
 
     @app.put("/api/node-params")
     def node_params(body: dict = Body(...)):
-        """Set a library node's parameters: {id, params}."""
+        """Set a template node's parameters: {id, params}."""
         import yaml
         p = project()
-        f = p.safe_path(body["id"])
-        if not (body["id"].startswith("steps/") and f.suffix == ".yaml" and f.exists()):
-            raise HTTPException(400, "not a library node")
+        node = p.nodes.get(body["id"])
+        if node is None or not node.uses:
+            raise HTTPException(400, "not a node made from a template")
+        f = p.safe_path(node.id)
         cfg = yaml.safe_load(f.read_text()) or {}
         params = {}
         for k, v in (body.get("params") or {}).items():
@@ -404,20 +517,68 @@ def create_app(root: Path, provider=None) -> FastAPI:
         f.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
         return {"ok": True}
 
-    @app.post("/api/library/save")
-    def library_save(body: dict = Body(...)):
-        """Copy a SQL or Python node into the library: {node, name}."""
+    @app.post("/api/templates/save")
+    def template_save(body: dict = Body(...)):
+        """Save a node as a template: {node, name}. A single input table becomes the {{table}} parameter."""
+        import re
         p = project()
         node = p.nodes.get(body["node"])
-        if node is None or node.kind not in ("sql", "python") or node.uses:
-            raise HTTPException(400, "only SQL and Python nodes can be saved as library steps")
-        name = (body.get("name") or node.name).strip().lower().replace(" ", "_")
-        rel = f"{LIBRARY}/{name}{Path(node.id).suffix}"
-        if (p.root / rel).exists():
+        if node is None or node.uses:
+            raise HTTPException(400, "pick a node that isn't already made from a template")
+        name = _clean(body.get("name") or node.name)
+        rel = f"{TEMPLATES}/{name}{KIND_EXT.get(node.kind) or '.' + node.kind + '.yaml'}"
+        if (p.root / rel).exists() and not body.get("dry"):
             raise HTTPException(409, f"{rel} already exists")
-        (p.root / LIBRARY).mkdir(exist_ok=True)
-        (p.root / rel).write_text((p.root / node.id).read_text())
-        return {"id": rel, "params": library_params((p.root / rel).read_text())}
+        text = (p.root / node.id).read_text()
+        if len(node.inputs) == 1 and body.get("param", True):
+            t = node.inputs[0]
+            text = re.sub(rf"\b{re.escape(t)}\b", "{{table}}", text)
+            text = f"{'--' if node.kind == 'sql' else '#'} param table: table to read = {t}\n" + text
+        if body.get("dry"):
+            return {"id": rel, "text": text, "params": library_params(text), "exists": (p.root / rel).exists()}
+        (p.root / TEMPLATES).mkdir(exist_ok=True)
+        (p.root / rel).write_text(text)
+        return {"id": rel, "params": library_params(text)}
+
+    # home: the project list
+    @app.get("/api/home")
+    def get_home():
+        c = current["ctx"]
+        return {"current": str(c.root) if c else None, "projects": home.projects(),
+                "folder": str(home.default_folder())}
+
+    def _opened(r: Path) -> dict:
+        switch(r)
+        return {"path": str(r), "name": Project(r).name}
+
+    @app.post("/api/home/open")
+    def home_open(body: dict = Body(...)):
+        try:
+            return _opened(home.open_existing(body["path"]))
+        except Exception as e:
+            bad(e)
+
+    @app.post("/api/home/create")
+    def home_create(body: dict = Body(...)):
+        try:
+            return _opened(home.create(body.get("name") or "", body.get("folder") or None, body.get("example")))
+        except Exception as e:
+            bad(e)
+
+    @app.post("/api/home/clone")
+    def home_clone(body: dict = Body(...)):
+        try:
+            return _opened(home.clone(body["url"], body.get("folder") or None))
+        except Exception as e:
+            bad(e)
+
+    @app.post("/api/home/forget")
+    def home_forget(body: dict = Body(...)):
+        home.forget(body["path"])
+        c = current["ctx"]
+        if c and str(c.root) == str(Path(body["path"]).resolve()):
+            current["ctx"] = None
+        return {"ok": True}
 
     @app.get("/api/changes")
     def get_changes():

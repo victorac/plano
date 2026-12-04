@@ -22,7 +22,8 @@ def head(root: Path) -> str | None:
 def status(root: Path) -> dict:
     if not is_repo(root):
         return {"repo": False}
-    changed = [line[3:] for line in _git(root, "status", "--porcelain").splitlines()]
+    changed = [line[3:] for line in _git(root, "status", "--porcelain").splitlines()
+               if line[3:] not in ("uv.lock",)]
     return {"repo": True, "branch": _git(root, "branch", "--show-current", check=False), "head": head(root),
             "changed": changed}
 

@@ -11,12 +11,15 @@ import {
   type Node,
   type NodeChangeset,
   type NodeProps,
+  useReactFlow,
 } from "@xyflow/react";
+
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { AddItems, createNode, deleteNode, renameNode, runMode, SaveTemplateDialog } from "./actions";
 import { KIND_LABEL, api, nodeTitle, type Kind, type PNode, type ProjectData, type ProposedNode } from "./api";
 import { Icon, useApp } from "./ui";
 
-type Data = { node: PNode | ProposedNode; change?: "add" | "edit" | "delete"; selected: boolean; running: boolean };
+type Data = { node: PNode | ProposedNode; change?: "add" | "edit" | "delete"; selected: boolean; running: boolean; hl: boolean };
 type FlowNode = Node<Data, "plano">;
 
 const W = 210;
@@ -29,13 +32,17 @@ function subline(n: PNode | ProposedNode, change?: string) {
   if (change === "add") return "proposed";
   const p = n as PNode;
   if (p.problems?.length) return `${p.problems.length} problem${p.problems.length > 1 ? "s" : ""}`;
-  if (p.kind === "view") return p.config?.mark === "table" ? "table" : `${p.config?.mark ?? "chart"} chart`;
+  if (p.kind === "chart") return p.config?.mark === "table" ? "table" : `${p.config?.mark ?? "chart"} chart`;
+  if (p.kind === "export") {
+    const f = p.config?.path ?? `output/${p.name}.${p.config?.format ?? "xlsx"}`;
+    return [f.split("/").pop(), p.state === "stale" ? "needs run" : p.state === "new" ? "not written yet" : ""].filter(Boolean).join(" · ");
+  }
   const rows = Object.values(p.rows ?? {});
   const parts = [];
   if (rows.length) parts.push(rows.map((r) => r.toLocaleString("en-US")).join(" · ") + " rows");
   if (p.state === "stale") parts.push("needs run");
   if (p.state === "new") parts.push("not run yet");
-  if (p.uses) parts.push("from library");
+  if (p.uses) parts.push("from template");
   return parts.join(" · ") || (p.kind === "source" ? p.config?.path ?? "" : "");
 }
 
@@ -46,7 +53,7 @@ function PlanoNode({ data }: NodeProps<FlowNode>) {
   const state = data.running ? "running" : data.change === "add" ? "proposed" : n.state;
   const label = kind === "source" ? (n.config?.kind ?? "source").toUpperCase() : KIND_LABEL[kind].toUpperCase();
   return (
-    <div className={`pnode k-${kind} ${data.change ? "chg-" + data.change : ""} ${data.selected ? "sel" : ""} ${n.problems?.length ? "bad" : ""}`}>
+    <div className={`pnode k-${kind} ${data.change ? "chg-" + data.change : ""} ${data.selected ? "sel" : ""} ${n.problems?.length ? "bad" : ""} ${data.hl ? "hl" : ""}`}>
       {kind !== "source" && <Handle type="target" position={Position.Left} />}
       <div className="pnode-top">
         <span className={`kindtag k-${kind} sm`}>{label}</span>
@@ -55,19 +62,19 @@ function PlanoNode({ data }: NodeProps<FlowNode>) {
       </div>
       <div className="pnode-name">{nodeTitle(n as any)}</div>
       <div className={`pnode-sub ${n.problems?.length ? "err" : ""}`}>{subline(n, data.change)}</div>
-      {kind !== "view" && <Handle type="source" position={Position.Right} />}
-      {kind !== "view" && !data.change && (
+      {kind !== "chart" && kind !== "export" && <Handle type="source" position={Position.Right} />}
+      {kind !== "chart" && kind !== "export" && !data.change && (
         <button
           className="add-after nodrag"
-          aria-label={`Add a step after ${n.name}`}
-          title="Add a step after this one"
+          aria-label={`Add a node after ${n.name}`}
+          title="Add a node that uses this table"
           onClick={(e) => {
             e.stopPropagation();
             const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
             openMenu(n.id, { x: r.right + 8, y: r.top - 8 });
           }}
         >
-          <Icon name="plus" size={14} />
+          <Icon name="plus" size={14} className="plus" />
         </button>
       )}
     </div>
@@ -91,24 +98,19 @@ function autoLayout(ids: string[], edges: { source: string; target: string }[]) 
   return out;
 }
 
-function AddMenu({ node, at, onClose, onCreated }: { node: PNode; at: { x: number; y: number }; onClose: () => void; onCreated: (id: string) => void }) {
-  const app = useApp();
-  const table = node.outputs[0];
-  async function create(kind: string) {
-    const base = kind === "view" ? `${table}_chart` : `${table}_${kind === "python" ? "step" : "query"}`;
-    try {
-      const r = await api.post<{ id: string }>("/api/nodes", { kind, name: base, inputs: [table] });
-      onCreated(r.id);
-    } catch (e) {
-      try {
-        const r = await api.post<{ id: string }>("/api/nodes", { kind, name: `${base}_${Date.now() % 1000}`, inputs: [table] });
-        onCreated(r.id);
-      } catch (e2) {
-        app.toast(String(e2));
-      }
-    }
-    onClose();
-  }
+type Menu =
+  | { type: "after"; id: string; at: { x: number; y: number } }
+  | { type: "pane"; at: { x: number; y: number }; flow: { x: number; y: number } }
+  | { type: "node"; id: string; at: { x: number; y: number } };
+
+function Popup({ at, onClose, children }: { at: { x: number; y: number }; onClose: () => void; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState(at);
+  useEffect(() => {
+    // keep the whole menu on screen, measured once it is drawn
+    const r = ref.current?.getBoundingClientRect();
+    if (r) setPos({ x: Math.max(8, Math.min(at.x, innerWidth - r.width - 8)), y: Math.max(8, Math.min(at.y, innerHeight - r.height - 8)) });
+  }, [at.x, at.y]);
   useEffect(() => {
     const close = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", close);
@@ -116,26 +118,9 @@ function AddMenu({ node, at, onClose, onCreated }: { node: PNode; at: { x: numbe
   }, [onClose]);
   return (
     <>
-      <div className="menu-bg" onClick={onClose} />
-      <div role="menu" className="menu" style={{ left: Math.min(at.x, window.innerWidth - 260), top: Math.min(at.y, window.innerHeight - 260) }}>
-        <div className="menu-head">
-          Add after <b>{nodeTitle(node)}</b>
-        </div>
-        <button role="menuitem" onClick={() => (app.openAssistant(`Add a step after ${node.name} that `, [node.id]), onClose())}>
-          <Icon name="spark" /> Describe it to the assistant…
-        </button>
-        <button role="menuitem" onClick={() => create("sql")}>
-          <span className="kindtag k-sql sm">SQL</span> Transform with SQL
-        </button>
-        <button role="menuitem" onClick={() => create("python")}>
-          <span className="kindtag k-python sm">PY</span> Python step
-        </button>
-        <button role="menuitem" onClick={() => create("view")}>
-          <span className="kindtag k-view sm">CHART</span> Chart or table
-        </button>
-        <button role="menuitem" onClick={() => (app.go(`#/library?input=${encodeURIComponent(table)}`), onClose())}>
-          <Icon name="library" /> From the step library…
-        </button>
+      <div className="menu-bg" onClick={onClose} onContextMenu={(e) => (e.preventDefault(), onClose())} />
+      <div role="menu" ref={ref} className="menu fixed" style={{ left: pos.x, top: pos.y }}>
+        {children}
       </div>
     </>
   );
@@ -146,14 +131,19 @@ export function Canvas({
   selected,
   onSelect,
   runningNode,
+  highlight,
 }: {
   project: ProjectData;
   selected: string | null;
   onSelect: (id: string | null) => void;
   runningNode: string | null;
+  highlight: string[];
 }) {
   const app = useApp();
-  const [menu, setMenu] = useState<{ id: string; at: { x: number; y: number } } | null>(null);
+  const rf = useReactFlow();
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const [tplNode, setTplNode] = useState<PNode | null>(null);
+  const wrap = useRef<HTMLDivElement>(null);
 
   const { all, change, edges } = useMemo(() => {
     const change: Record<string, "add" | "edit" | "delete"> = {};
@@ -221,12 +211,12 @@ export function Canvas({
           type: "plano",
           deletable: false,
           position: pos,
-          data: { node: n, change: change[n.id], selected: n.id === selected, running: n.id === runningNode },
+          data: { node: n, change: change[n.id], selected: n.id === selected, running: n.id === runningNode, hl: highlight.includes(n.id) },
           selected: n.id === selected,
         };
       }),
     );
-  }, [all, change, edges, selected, runningNode, project.layout]);
+  }, [all, change, edges, selected, runningNode, project.layout, highlight.join()]);
 
   function onNodesChange(ch: NodeChangeset<FlowNode>) {
     setNodes((ns) => {
@@ -271,10 +261,29 @@ export function Canvas({
     app.refresh();
   }
 
-  const menuNode = menu && project.nodes.find((n) => n.id === menu.id);
+  const menuNode = menu && menu.type !== "pane" ? project.nodes.find((n) => n.id === menu.id) : undefined;
+  const close = () => setMenu(null);
+  const created = (id: string | null) => id && onSelect(id);
+  /** Where a new node goes: right of its source, or where the canvas menu was opened. */
+  const placeAfter = (id: string) => {
+    const p = positions.current[id];
+    if (!p) return undefined;
+    const taken = Object.values(positions.current);
+    let y = p.y;
+    while (taken.some((q) => Math.abs(q.x - (p.x + W + 70)) < W && Math.abs(q.y - y) < H + 10)) y += H + 30;
+    return { x: p.x + W + 70, y };
+  };
+  function openAddButton(e: React.MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const box = wrap.current!.getBoundingClientRect();
+    const flow = rf.screenToFlowPosition({ x: box.left + box.width / 2 - W / 2, y: box.top + box.height / 2 - H / 2 });
+    setMenu({ type: "pane", at: { x: r.left, y: r.bottom + 6 }, flow });
+  }
   return (
-    <MenuCtx.Provider value={(id, at) => setMenu({ id, at })}>
+    <MenuCtx.Provider value={(id, at) => setMenu({ type: "after", id, at })}>
+      <div ref={wrap} className="flow-wrap">
       <ReactFlow
+        className={highlight.length ? "dimmed" : ""}
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
@@ -285,9 +294,19 @@ export function Canvas({
         onNodeClick={(_, n) => onSelect(n.id)}
         onNodeDoubleClick={(_, n) => app.go(`#/node/${encodeURIComponent(n.id)}`)}
         onPaneClick={() => onSelect(null)}
+        onPaneContextMenu={(e) => {
+          e.preventDefault();
+          setMenu({ type: "pane", at: { x: e.clientX, y: e.clientY }, flow: rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }) });
+        }}
+        onNodeContextMenu={(e, n) => {
+          e.preventDefault();
+          if (!project.nodes.some((x) => x.id === n.id)) return;
+          onSelect(n.id);
+          setMenu({ type: "node", id: n.id, at: { x: e.clientX, y: e.clientY } });
+        }}
         fitView
         forceColorMode="light"
-        fitViewOptions={{ padding: 0.3, maxZoom: 1 }}
+        fitViewOptions={{ padding: 0.15, maxZoom: 1, minZoom: 0.6 }}
         minZoom={0.2}
         proOptions={{ hideAttribution: true }}
         deleteKeyCode={["Backspace", "Delete"]}
@@ -296,17 +315,92 @@ export function Canvas({
         <Background gap={20} size={1.2} color="#d3d3cc" />
         <Controls showInteractive={false} position="bottom-left" />
       </ReactFlow>
-      {menu && menuNode && (
-        <AddMenu
-          node={menuNode}
-          at={menu.at}
-          onClose={() => setMenu(null)}
-          onCreated={(id) => {
-            app.refresh();
-            onSelect(id);
-          }}
-        />
+      </div>
+      <button className="btn canvas-add" onClick={openAddButton} title="Add a node (or right-click the canvas)">
+        <Icon name="plus" size={14} /> Add node
+      </button>
+      {menu?.type === "pane" && (
+        <Popup at={menu.at} onClose={close}>
+          <div className="menu-head">Add a node here</div>
+          <AddItems
+            onAssistant={() => (app.openAssistant("Add a node that "), close())}
+            onTemplate={() => (app.go("#/templates"), close())}
+            onPick={(k) => (close(), createNode(k, project, app, undefined, menu.flow, positions.current).then(created))}
+          />
+          <hr />
+          <button role="menuitem" onClick={() => (rf.fitView({ padding: 0.15, maxZoom: 1, duration: 200 }), close())}>
+            <Icon name="expand" /> Fit everything in view
+          </button>
+          <button
+            role="menuitem"
+            onClick={() => {
+              close();
+              positions.current = autoLayout(all.map((n) => n.id), edges);
+              setNodes((ns) => ns.map((n) => ({ ...n, position: positions.current[n.id] })));
+              saveLayout();
+              setTimeout(() => rf.fitView({ padding: 0.15, maxZoom: 1, duration: 200 }), 50);
+            }}
+          >
+            <Icon name="template" /> Tidy up the layout
+          </button>
+        </Popup>
       )}
+      {menu?.type === "after" && menuNode && (
+        <Popup at={menu.at} onClose={close}>
+          <div className="menu-head">
+            Use <b>{menuNode.outputs[0]}</b> in a new node
+          </div>
+          <AddItems
+            table={menuNode.outputs[0]}
+            onAssistant={() => (app.openAssistant(`Add a step after ${menuNode.name} that `, [menuNode.id]), close())}
+            onTemplate={() => (app.go(`#/templates?input=${encodeURIComponent(menuNode.outputs[0])}`), close())}
+            onPick={(k) => (close(), createNode(k, project, app, menuNode.outputs[0], placeAfter(menuNode.id), positions.current).then(created))}
+          />
+        </Popup>
+      )}
+      {menu?.type === "node" && menuNode && (
+        <Popup at={menu.at} onClose={close}>
+          <div className="menu-head">{nodeTitle(menuNode)}</div>
+          <button role="menuitem" onClick={() => (app.go(`#/node/${encodeURIComponent(menuNode.id)}`), close())}>
+            <Icon name="expand" /> Open full screen
+          </button>
+          <button role="menuitem" onClick={() => (close(), renameNode(menuNode, project, app).then(created))}>
+            <Icon name="edit" /> Rename…
+          </button>
+          <hr />
+          <button role="menuitem" disabled={project.running} onClick={() => (close(), runMode(menuNode, "update", app))}>
+            <Icon name="play" /> {menuNode.kind === "chart" ? "Update" : "Run"}
+          </button>
+          {menuNode.inputs.length > 0 && menuNode.kind !== "chart" && (
+            <button role="menuitem" disabled={project.running} onClick={() => (close(), runMode(menuNode, "only", app))}>
+              <span className="mi-pad" /> Run this node only
+            </button>
+          )}
+          {project.edges.some((e) => e.source === menuNode.id) && (
+            <button role="menuitem" disabled={project.running} onClick={() => (close(), runMode(menuNode, "downstream", app))}>
+              <span className="mi-pad" /> Run this and everything after it
+            </button>
+          )}
+          <hr />
+          {menuNode.outputs.length > 0 && (
+            <button role="menuitem" onClick={(e) => setMenu({ type: "after", id: menuNode.id, at: { x: e.clientX, y: e.clientY } })}>
+              <Icon name="plus" /> Add a node after it…
+            </button>
+          )}
+          {!menuNode.uses && (
+            <button role="menuitem" onClick={() => (setTplNode(menuNode), close())}>
+              <Icon name="template" /> Save as a template…
+            </button>
+          )}
+          <button role="menuitem" onClick={() => (app.openAssistant(`About ${menuNode.name}: `, [menuNode.id]), close())}>
+            <Icon name="spark" /> Ask the assistant about it
+          </button>
+          <button role="menuitem" className="danger" onClick={() => (close(), deleteNode(menuNode, app).then((ok) => ok && onSelect(null)))}>
+            <Icon name="trash" /> Delete
+          </button>
+        </Popup>
+      )}
+      {tplNode && <SaveTemplateDialog node={tplNode} onClose={() => setTplNode(null)} />}
     </MenuCtx.Provider>
   );
 }

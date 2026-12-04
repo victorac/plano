@@ -59,16 +59,67 @@ def execute(project: Project, node: Node, lake: Lake, tables: dict, *, code: str
         return out
 
 
-def node_status(project: Project, tables: dict, problems: dict | None = None) -> dict[str, str]:
+EXPORT_FORMATS = ("xlsx", "csv", "parquet")
+
+
+def export_path(project: Project, node: Node) -> Path:
+    cfg = node.config
+    fmt = cfg.get("format") or (Path(cfg["path"]).suffix.lstrip(".") if cfg.get("path") else "xlsx")
+    return project.safe_path(cfg.get("path") or f"output/{node.name}.{fmt}")
+
+
+def write_table_file(df, path: Path, fmt: str, sheet: str = "Sheet1", sep: str = ",") -> None:
+    """Write a DataFrame as xlsx, csv or parquet."""
+    if fmt not in EXPORT_FORMATS:
+        raise ValueError(f"unknown format {fmt!r}: use one of {', '.join(EXPORT_FORMATS)}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if fmt == "xlsx":
+        for c in df.columns:  # Excel has no time zones
+            if hasattr(df[c].dtype, "tz") and df[c].dtype.tz is not None:
+                df[c] = df[c].dt.tz_localize(None)
+        df.to_excel(path, sheet_name=sheet[:31], index=False)
+    elif fmt == "csv":
+        df.to_csv(path, index=False, sep=sep)
+    else:
+        df.to_parquet(path, index=False)
+
+
+def run_export(project: Project, node: Node, lake: Lake, tables: dict) -> dict:
+    t0 = time.time()
+    try:
+        (table,) = node.inputs or [None]
+        if table not in tables:
+            raise ValueError(f"table {table!r} has not been built")
+        path = export_path(project, node)
+        fmt = node.config.get("format") or path.suffix.lstrip(".")
+        write_table_file(lake.read_table(tables[table]["key"]), path, fmt, str(node.config.get("sheet") or table),
+                         node.config.get("sep") or ",")
+        return {"ok": True, "seconds": round(time.time() - t0, 2), "log": f"wrote {path.relative_to(project.root)}"}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "seconds": round(time.time() - t0, 2), "log": ""}
+
+
+def node_status(project: Project, tables: dict, problems: dict | None = None,
+                exports: dict | None = None) -> dict[str, str]:
     """node id -> new | stale | fresh | error (wiring problems)."""
     problems = project.problems() if problems is None else problems
+    if exports is None and any(n.kind == "export" for n in project.nodes.values()):
+        exports = Lake(project.lake_url).manifest().get("exports", {})
     out = {}
     for nid in project.order():
         n = project.nodes[nid]
         if nid in problems:
             out[nid] = "error"
-        elif n.kind == "view":
+        elif n.kind == "chart":
             out[nid] = "fresh" if all(t in tables for t in n.inputs) else "new"
+        elif n.kind == "export":
+            done = (exports or {}).get(nid)
+            fp = project.fingerprint(n, tables)
+            up = [out.get(e["source"]) for e in project.edges() if e["target"] == nid]
+            if not done or not export_path(project, n).exists():
+                out[nid] = "new"
+            else:
+                out[nid] = "stale" if fp is None or done.get("fingerprint") != fp or "stale" in up else "fresh"
         elif not all(o in tables for o in n.outputs):
             out[nid] = "new"
         else:
@@ -81,9 +132,13 @@ def node_status(project: Project, tables: dict, problems: dict | None = None) ->
 
 def run(project: Project, lake: Lake, targets: list[str] | None = None, force: bool = False,
         params: dict | None = None, on_event: Callable[[dict], None] = lambda e: None,
-        only: bool = False) -> dict:
+        only: bool = False, downstream: bool = False) -> dict:
     """Run stale nodes in dependency order: all, or the targets and their upstream.
-    With only=True, just the targets (always rerun; their inputs must be built)."""
+    With only=True, just the targets (always rerun; their inputs must be built).
+    With downstream=True, the targets' downstream nodes are targets too."""
+    if downstream and targets:
+        from .project import downstream as _down
+        targets = _down(project, targets)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(2)
     m = lake.manifest()
     tables = m["tables"]
@@ -96,7 +151,7 @@ def run(project: Project, lake: Lake, targets: list[str] | None = None, force: b
 
     for nid in (targets if only and targets else project.order(targets)):
         node = project.nodes[nid]
-        if node.kind == "view":
+        if node.kind == "chart":
             continue
         res: dict
         if nid in problems:
@@ -111,6 +166,18 @@ def run(project: Project, lake: Lake, targets: list[str] | None = None, force: b
                        else {"status": "error", "error": f"source file not found: {node.config.get('path')}"})
             elif fp is None:
                 res = {"status": "error", "error": "an input has not been built"}
+            elif node.kind == "export":
+                done = m.setdefault("exports", {}).get(nid) or {}
+                if not force and not only and done.get("fingerprint") == fp and export_path(project, node).exists():
+                    res = {"status": "skipped", "note": "up to date"}
+                else:
+                    on_event({"type": "node_started", "node": nid})
+                    out = run_export(project, node, lake, tables)
+                    res = {"status": "ok" if out["ok"] else "error", "seconds": out.get("seconds"),
+                           "log": out.get("log", ""), "error": out.get("error")}
+                    if out["ok"]:
+                        m["exports"][nid] = {"fingerprint": fp, "updated": time.time(), "run": run_id}
+                        lake.save_manifest(m)
             elif not force and not only and all(tables.get(o, {}).get("fingerprint") == fp for o in node.outputs):
                 res = {"status": "skipped", "note": "up to date"}
             else:

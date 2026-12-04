@@ -15,7 +15,8 @@ from .project import Project, is_node_path, parse_node
 from .runner import node_status
 
 ASSISTANT_TRAILER = "Proposed-by: Plano assistant"
-KIND_WORD = {"source": "Source", "sql": "SQL step", "python": "Python step", "view": "Chart"}
+AUTO = ("uv.lock",)  # Plano's own bookkeeping: saved with every version, never shown as a change
+KIND_WORD = {"source": "Source", "sql": "SQL step", "python": "Python step", "chart": "Chart"}
 
 
 def _assistant_file(project: Project) -> Path:
@@ -50,6 +51,8 @@ def _status(project: Project) -> list[tuple[str, str]]:
         if " -> " in path:
             path = path.split(" -> ", 1)[1]
         path = path.strip('"')
+        if path in AUTO:
+            continue
         st = "added" if code in ("??", "A ", "AM") else "deleted" if "D" in code else "modified"
         out.append((st, path))
     return out
@@ -60,7 +63,7 @@ def summarize(project: Project, path: str, status: str, old: str | None, new: st
     if not is_node_path(path):
         return {"plano.canvas.json": "Node positions on the canvas.", "plano.yaml": "Project settings.",
                 "pyproject.toml": "Libraries the steps use.", "uv.lock": "Exact library versions."}.get(
-            path, "Library step." if path.startswith("library/") else "Project file.")
+            path, "Template." if path.startswith("templates/") else "Project file.")
     n_new = parse_node(path, new, project.root) if new is not None else None
     n_old = parse_node(path, old, project.root) if old is not None else None
     n = n_new or n_old
@@ -98,7 +101,7 @@ def changes(project: Project) -> dict:
         return {"repo": False, "groups": []}
     mine = assistant_paths(project)
     status = node_status(project, Lake(project.lake_url).manifest()["tables"])
-    nodes, library, other = [], [], []
+    nodes, templates, other = [], [], []
     for st, path in _status(project):
         p = project.root / path
         new = p.read_text(errors="replace") if p.exists() and p.stat().st_size < 2_000_000 else None
@@ -110,8 +113,8 @@ def changes(project: Project) -> dict:
             item.update(node={"id": path, "name": n.name, "kind": n.kind, "outputs": n.outputs,
                               "state": status.get(path)})
             nodes.append(item)
-        elif path.startswith("library/"):
-            library.append(item)
+        elif path.startswith("templates/"):
+            templates.append(item)
         else:
             item["label"] = {"plano.canvas.json": "Canvas layout", "plano.yaml": "Project settings",
                              "pyproject.toml": "Libraries"}.get(path, path)
@@ -119,7 +122,7 @@ def changes(project: Project) -> dict:
             other.append(item)
     groups = [g for g in (
         {"id": "pipeline", "title": "Pipeline", "items": nodes},
-        {"id": "library", "title": "Step library", "items": library},
+        {"id": "templates", "title": "Templates", "items": templates},
         {"id": "project", "title": "Project", "items": other}) if g["items"]]
     return {"repo": True, **sync_status(project), "groups": groups}
 
@@ -158,11 +161,11 @@ def checks(project: Project, paths: list[str]) -> list[dict]:
     broken = [p for p in node_paths if p in problems]
     out.append({"ok": not broken, "text": "No broken connections or errors" if not broken else
                 f"{len(broken)} changed node{'s' if len(broken) > 1 else ''} with problems", "nodes": broken})
-    unrun = [p for p in node_paths if status.get(p) in ("new", "stale") and project.nodes[p].kind != "view"]
+    unrun = [p for p in node_paths if status.get(p) in ("new", "stale") and project.nodes[p].kind != "chart"]
     out.append({"ok": not unrun, "text": "Changed nodes ran on the current data" if not unrun else
                 f"{len(unrun)} changed node{'s' if len(unrun) > 1 else ''} not run since the change", "nodes": unrun,
                 "action": "run" if unrun else None})
-    downstream = [n for n, s in status.items() if s == "stale" and n not in node_paths and project.nodes[n].kind != "view"]
+    downstream = [n for n, s in status.items() if s == "stale" and n not in node_paths and project.nodes[n].kind != "chart"]
     if downstream:
         out.append({"ok": False, "warning": True, "text": f"{len(downstream)} other node{'s are' if len(downstream) > 1 else ' is'} out of date",
                     "nodes": downstream, "action": "run"})
@@ -205,10 +208,13 @@ def commit(project: Project, paths: list[str], message: str, details: str = "") 
         body += "\n\n" + details.strip()
     if any(p in mine for p in paths):
         body += "\n\n" + ASSISTANT_TRAILER
-    head = gitutil.commit(project.root, body, paths)
+    auto = [p for p in AUTO if (project.root / p).exists() or head_text(project, p) is not None]
+    head = gitutil.commit(project.root, body, paths + auto)
     if head:
         left = {p: m for p, m in mine.items() if p not in paths}
-        _assistant_file(project).write_text(json.dumps(left, indent=1))
+        if left or _assistant_file(project).exists():
+            _assistant_file(project).parent.mkdir(exist_ok=True)
+            _assistant_file(project).write_text(json.dumps(left, indent=1))
     return head
 
 

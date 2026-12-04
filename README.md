@@ -13,12 +13,15 @@ You need [uv](https://docs.astral.sh/uv/) and Node 20+ (to build the UI).
 ```sh
 git clone https://github.com/victorac/plano && cd plano
 npm ci --prefix web && npm run build --prefix web   # builds the UI into plano/web_dist
-uv run plano init ~/plano-retail --example retail    # a sample project with a messy Excel export
-uv run plano open ~/plano-retail                     # opens http://127.0.0.1:8765
+uv run plano                                         # opens the project list at http://127.0.0.1:8765
 ```
 
+From the project list, create a project (empty or the retail example, a messy
+Excel export), clone one from Git, or open a folder. `plano open <folder>` opens
+one project directly.
+
 The assistant uses your own key: set `ANTHROPIC_API_KEY` (or `OPENAI_API_KEY`
-with `llm.provider: openai`) before `plano open`. For a local model, point
+with `llm.provider: openai`) before starting Plano. For a local model, point
 `llm.base_url` in `plano.yaml` at any OpenAI-compatible server (Ollama,
 LM Studio) with `provider: openai`.
 
@@ -31,14 +34,18 @@ pyproject.toml        libraries your nodes use (nodes run in this uv environment
 sources/vendas.yaml   source node: an Excel or CSV file
 steps/clean.sql       SQL node (DuckDB)      -- inputs: vendas
 steps/forecast.py     Python node            inputs = [...]; outputs = [...]; def run(ctx)
-views/chart.yaml      chart or table node
+charts/chart.yaml     chart or table node    title, table, mark, x, y, color, ...
+exports/finance.yaml  export node: writes a table to Excel, CSV or Parquet on every run
+templates/top_n.sql   a template: any node with {{parameters}}, reused across the project
 .lake/                Parquet tables (not in Git)
+output/               files written by export nodes (not in Git)
 ```
 
 Edges on the canvas are data dependencies declared in the files; drawing
 or deleting an edge edits them. The assistant never writes files directly:
 it tries code against your data and proposes changes, which appear on the
-canvas as new or changed nodes with a diff. Accepting one commits it.
+canvas as new or changed nodes with a diff. Accepted changes are saved
+as a version (a Git commit) from the Review page.
 
 ## Command line
 

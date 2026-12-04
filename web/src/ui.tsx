@@ -1,16 +1,78 @@
-import { createContext, useContext, useState, type ReactNode } from "react";
+import { createContext, useContext, useRef, useState, type ReactNode } from "react";
 import { KIND_LABEL, STATE_LABEL, type Kind, type State } from "./api";
 
-// app-wide context: detail level, navigation, toasts
-
-export type Detail = "simple" | "full";
+// app-wide context: navigation, toasts, assistant
 
 export interface AppCtx {
-  detail: Detail;
   go: (hash: string) => void;
   toast: (msg: string) => void;
   openAssistant: (prefill?: string, context?: string[]) => void;
   refresh: () => void;
+  /** Ask for a line of text in a small dialog; null if cancelled. */
+  prompt: (o: PromptOpts) => Promise<string | null>;
+  /** Nodes to emphasise on the canvas (hovering a connection). */
+  highlight: (ids: string[]) => void;
+}
+
+export interface PromptOpts {
+  title: string;
+  label: string;
+  value?: string;
+  hint?: ReactNode;
+  ok?: string;
+  check?: (v: string) => string | null;
+}
+
+/** The dialog behind app.prompt. */
+export function PromptDialog({ opts, onDone }: { opts: PromptOpts; onDone: (v: string | null) => void }) {
+  const [v, setV] = useState(opts.value ?? "");
+  const err = opts.check?.(v) ?? null;
+  return (
+    <div className="modal-bg" onMouseDown={(e) => e.target === e.currentTarget && onDone(null)}>
+      <form
+        className="modal"
+        role="dialog"
+        aria-label={opts.title}
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!err && v.trim()) onDone(v.trim());
+        }}
+        onKeyDown={(e) => e.key === "Escape" && onDone(null)}
+      >
+        <h2>{opts.title}</h2>
+        <label className="field">
+          <span>{opts.label}</span>
+          <input autoFocus value={v} onChange={(e) => setV(e.target.value)} onFocus={(e) => e.target.select()} />
+        </label>
+        {err ? <div className="err small">{err}</div> : opts.hint && <div className="muted small">{opts.hint}</div>}
+        <div className="row gap-s end">
+          <button type="button" className="btn" onClick={() => onDone(null)}>
+            Cancel
+          </button>
+          <button className="btn primary" disabled={!!err || !v.trim()}>
+            {opts.ok ?? "OK"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+/** A modal shell for richer dialogs. */
+export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+  return (
+    <div className="modal-bg" onMouseDown={(e) => e.target === e.currentTarget && onClose()} onKeyDown={(e) => e.key === "Escape" && onClose()}>
+      <div className={`modal ${wide ? "wide" : ""}`} role="dialog" aria-label={title}>
+        <div className="row">
+          <h2 className="grow">{title}</h2>
+          <button className="ibtn" aria-label="Close" onClick={onClose}>
+            <Icon name="close" />
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
 }
 
 export const Ctx = createContext<AppCtx>(null as any);
@@ -72,6 +134,14 @@ const P: Record<string, ReactNode> = {
   file: <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5" />,
   table: <path d="M3 5h18v14H3zM3 10h18M9 5v14" />,
   library: <path d="M4 4h4v16H4zM10 4h4v16h-4zM16 5l3.5-.9 3 15.5-3.5.9z" />,
+  template: <path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM16.5 13v7M13 16.5h7" />,
+  home: <path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z" />,
+  settings: (
+    <g>
+      <circle cx="12" cy="12" r="3" />
+      <path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1" />
+    </g>
+  ),
   search: (
     <g>
       <circle cx="11" cy="11" r="7" />
@@ -85,6 +155,8 @@ const P: Record<string, ReactNode> = {
   cloud: <path d="M7 18a5 5 0 1 1 1-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8z" />,
   upload: <path d="M12 16V4M7 9l5-5 5 5M5 20h14" />,
   download: <path d="M12 4v12M7 11l5 5 5-5M5 20h14" />,
+  panelL: <path d="M4 5h16v14H4zM9 5v14" />,
+  panelR: <path d="M4 5h16v14H4zM15 5v14" />,
   edit: <path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4" />,
 };
 
@@ -114,7 +186,31 @@ export function StatePill({ state, running }: { state: State | null | undefined;
   return <span className={`pill s-${state}`}>{STATE_LABEL[state]}</span>;
 }
 
-/** A collapsible section whose open state is remembered per key. */
+/** A drag handle that resizes a pane. dx is the pointer movement since the drag started. */
+export function Resizer({ side, onResize, label }: { side: "left" | "right"; onResize: (dx: number, start: boolean) => void; label: string }) {
+  const startX = useRef<number | null>(null);
+  return (
+    <div
+      className={`resizer ${side}`}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      onPointerDown={(e) => {
+        startX.current = e.clientX;
+        (e.target as HTMLElement).setPointerCapture(e.pointerId);
+        onResize(0, true);
+        document.body.classList.add("resizing");
+      }}
+      onPointerMove={(e) => startX.current !== null && onResize(e.clientX - startX.current, false)}
+      onPointerUp={() => {
+        startX.current = null;
+        document.body.classList.remove("resizing");
+      }}
+    />
+  );
+}
+
+/** A collapsible section whose open state is remembered per key (give node sections a node-specific id). */
 export function Section({
   id,
   title,

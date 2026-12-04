@@ -41,12 +41,16 @@ A project is a folder of node files. Every node's outputs are Parquet tables in 
   and a function run(ctx): ctx.read(name) -> pandas DataFrame, ctx.sql(query) -> DataFrame (DuckDB over the
   inputs), ctx.write(name, df), ctx.params (dict). With a single output, run may return the DataFrame.
   Libraries must be listed in the project's pyproject.toml dependencies.
-- views/<name>.yaml: a chart or table for the user. Keys: title, table, mark (line | bar | dot | area | table),
-  x, y, color (optional), sum (true to add up y over the other columns), limit (rows for mark: table).
+- charts/<name>.yaml: a chart or table for the user. Keys: title, table, mark (line | bar | dot | area | table),
+  x, y, color (optional), fx (optional: one panel per value), agg (sum|avg|count|min|max|median: y aggregated, grouped by x, color and fx),
+  sort (bar charts: -y | y | x), limit (rows for mark: table).
+- exports/<name>.yaml: writes a table to a file on every run. Keys: description, table, format (xlsx | csv | parquet),
+  path (in the project, e.g. output/<name>.xlsx), sheet (xlsx).
 
-- steps/<name>.yaml: a node made from a reusable library step: `uses: library/<step>.sql` (or .py) and
-  `params: {...}`. Library steps (library/*.sql|py) are templates with {{param}} placeholders and header lines
-  `-- param <name>: <description> = <default>`. Prefer an existing library step when one fits (list_library).
+- A node made from a template is a .yaml file in its kind's folder: `uses: templates/<file>` and `params: {...}`.
+  Templates (templates/*.sql | .py | .source.yaml | .chart.yaml | .export.yaml) have {{param}} placeholders and
+  header lines `-- param <name>: <description> = <default>` (`#` in YAML and Python). Prefer an existing
+  template when one fits (list_templates).
 
 Table names: lowercase letters, digits and underscores. Prefer SQL for cleaning, joining and aggregating;
 Python for modelling, forecasting and anything SQL can't do. Keep nodes small and single-purpose so the canvas
@@ -76,7 +80,7 @@ TOOLS = [
     {"name": "try_node", "description": "Run a node file's proposed content against the current lake without saving anything. Returns a preview of its outputs, or the error.",
      "input_schema": {"type": "object", "properties": {"path": {"type": "string", "description": "e.g. steps/clean.sql"},
                                                        "content": {"type": "string"}}, "required": ["path", "content"]}},
-    {"name": "list_library", "description": "Reusable steps in the project's library, with their parameters and where they are used.",
+    {"name": "list_templates", "description": "The project's templates (reusable nodes), with their parameters and where they are used.",
      "input_schema": {"type": "object", "properties": {}}},
     {"name": "propose_changes", "description": "Propose new or changed files for the user to review. Give whole file contents; content null deletes the file.",
      "input_schema": {"type": "object", "properties": {
@@ -221,8 +225,8 @@ class Agent:
             missing = [t for t in node.inputs if t not in tables]
             if missing:
                 return {"ok": False, "error": f"inputs not in the lake yet: {missing}"}, None
-            if node.kind == "view":
-                return {"ok": True, "note": "views are not run; the table exists"}, None
+            if node.kind in ("chart", "export"):
+                return {"ok": True, "note": "charts are not run; the table exists"}, None
             if node.kind == "source":
                 node.config = __import__("yaml").safe_load(args["content"]) or {}
             code = project.code(node) if node.uses else args["content"]
@@ -234,8 +238,8 @@ class Agent:
                 for o in res["outputs"].values():
                     o.pop("rows", None)
             return res, {"type": "try", "path": rel, "ok": out["ok"], "error": out.get("error")}
-        if name == "list_library":
-            return project.library(), None
+        if name == "list_templates":
+            return project.templates(), None
         if name == "propose_changes":
             prop = proposals.create(project, args.get("message", ""), args.get("files", []))
             return {"proposal": prop["id"], "status": "waiting for the user to review"}, \

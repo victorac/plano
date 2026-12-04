@@ -142,7 +142,7 @@ def test_openai_message_conversion():
 def test_server(proj):
     c = TestClient(create_app(proj.root, provider=Scripted([[{"type": "text", "text": "hello"}]])))
     p = c.get("/api/project").json()
-    assert {n["state"] for n in p["nodes"]} == {"new"} and len(p["edges"]) == 5
+    assert {n["state"] for n in p["nodes"]} == {"new"} and len(p["edges"]) == 6
     assert c.post("/api/run", json={}).status_code == 403  # no X-Plano header
     h = {"X-Plano": "1"}
     assert c.post("/api/run", json={}, headers=h).json()["ok"]
@@ -152,7 +152,7 @@ def test_server(proj):
         __import__("time").sleep(0.05)
     assert c.get("/api/run").json()["last"]["ok"]
     assert c.get("/api/tables/monthly").json()["total"] == 4 * 3 * 35
-    v = c.get("/api/views/sales_forecast").json()
+    v = c.get("/api/charts/sales_forecast").json()
     assert v["spec"]["mark"] == "line" and v["rows"]
     lines = [json.loads(x) for x in c.post("/api/chat", json={"message": "hi"}, headers=h).text.splitlines()]
     assert [e["type"] for e in lines] == ["user", "assistant", "done"]
@@ -169,32 +169,132 @@ def test_edit_inputs():
     assert parse_node("steps/x.sql", edit_inputs("steps/x.sql", sql, remove="a")).inputs == []
     py = 'inputs = ["a"]\noutputs = ["y"]\ndef run(ctx): pass\n'
     assert parse_node("steps/y.py", edit_inputs("steps/y.py", py, add="b")).inputs == ["a", "b"]
-    assert parse_node("views/v.yaml", edit_inputs("views/v.yaml", "title: T\n", add="a")).inputs == ["a"]
+    assert parse_node("charts/v.yaml", edit_inputs("charts/v.yaml", "title: T\n", add="a")).inputs == ["a"]
 
 
-def test_library_steps(proj):
-    (proj.root / "library").mkdir(exist_ok=True)
-    (proj.root / "library/top_n.sql").write_text(
+def test_templates(proj):
+    (proj.root / "templates").mkdir(exist_ok=True)
+    (proj.root / "templates/top_n.sql").write_text(
         "-- Keep the top N rows of a measure within each group\n"
         "-- param table: input table\n-- param n: rows to keep = 5\n"
         "-- inputs: {{table}}\n"
         "select * from (select *, row_number() over (partition by {{group}} order by {{measure}} desc) as rank\n"
         "from {{table}}) where rank <= {{n}}\n")
     p = Project(proj.root)
-    lib = p.library()[0]
+    lib = p.templates()[0]
     assert [x["name"] for x in lib["params"]] == ["table", "group", "measure", "n"]
     assert lib["params"][3]["default"] == "5" and lib["doc"].startswith("Keep the top")
     (proj.root / "steps/top_stores.yaml").write_text(
-        "uses: library/top_n.sql\nparams: {table: monthly, group: category, measure: revenue, n: 2}\n")
+        "uses: templates/top_n.sql\nparams: {table: monthly, group: category, measure: revenue, n: 2}\n")
     p = Project(proj.root)
     n = p.nodes["steps/top_stores.yaml"]
     assert (n.kind, n.inputs, n.outputs) == ("sql", ["monthly"], ["top_stores"])
     rec = run(p, Lake(p.lake_url))
     assert rec["ok"], rec
     assert Lake(p.lake_url).manifest()["tables"]["top_stores"]["rows"] == 3 * 2  # top 2 rows in each of 3 categories
-    # editing the library step makes the node stale
-    (proj.root / "library/top_n.sql").write_text((proj.root / "library/top_n.sql").read_text() + "\n")
+    # editing the template makes the node stale
+    (proj.root / "templates/top_n.sql").write_text((proj.root / "templates/top_n.sql").read_text() + "\n")
     p = Project(proj.root)
     assert node_status(p, Lake(p.lake_url).manifest()["tables"])["steps/top_stores.yaml"] == "stale"
-    (proj.root / "steps/bad.yaml").write_text("uses: library/top_n.sql\nparams: {table: monthly}\n")
+    (proj.root / "steps/bad.yaml").write_text("uses: templates/top_n.sql\nparams: {table: monthly}\n")
     assert "missing parameter" in Project(proj.root).nodes["steps/bad.yaml"].error
+
+
+def test_exports_and_chart_templates(proj):
+    (proj.root / "exports/monthly_xlsx.yaml").write_text("description: For finance\ntable: monthly\nformat: xlsx\n")
+    (proj.root / "templates/bar.chart.yaml").write_text(
+        "# param table: table to draw\n# param x: categories\ntitle: Totals\ntable: '{{table}}'\nmark: bar\nx: '{{x}}'\ny: revenue\nsum: true\n")
+    (proj.root / "charts/by_store.yaml").write_text("uses: templates/bar.chart.yaml\nparams: {table: monthly, x: store}\n")
+    p = Project(proj.root)
+    ex, ch = p.nodes["exports/monthly_xlsx.yaml"], p.nodes["charts/by_store.yaml"]
+    assert (ex.kind, ex.inputs, ex.outputs) == ("export", ["monthly"], [])
+    assert (ch.kind, ch.inputs, ch.config["x"]) == ("chart", ["monthly"], "store")
+    assert {t["kind"] for t in p.templates()} == {"sql", "chart"}
+    rec = run(p, Lake(p.lake_url))
+    assert rec["ok"] and rec["nodes"]["exports/monthly_xlsx.yaml"]["status"] == "ok"
+    import pandas as pd
+    assert len(pd.read_excel(proj.root / "output/monthly_xlsx.xlsx")) == 4 * 3 * 35
+    st = node_status(Project(proj.root), Lake(p.lake_url).manifest()["tables"])
+    assert st["exports/monthly_xlsx.yaml"] == "fresh" and st["charts/by_store.yaml"] == "fresh"
+    assert run(p, Lake(p.lake_url))["nodes"]["exports/monthly_xlsx.yaml"]["status"] == "skipped"
+
+
+def test_home_and_downloads(proj, tmp_path, monkeypatch):
+    monkeypatch.setenv("PLANO_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PLANO_PROJECTS", str(tmp_path / "projects"))
+    c = TestClient(create_app(None))
+    h = {"X-Plano": "1"}
+    assert c.get("/api/project").status_code == 409
+    r = c.post("/api/home/create", json={"name": "Blank one"}, headers=h).json()
+    assert r["path"].endswith("blank-one") and c.get("/api/project").json()["name"] == "Blank one"
+    assert c.post("/api/home/open", json={"path": str(proj.root)}, headers=h).status_code == 200
+    names = [x["name"] for x in c.get("/api/home").json()["projects"]]
+    assert names == ["Retail example", "Blank one"]
+    assert c.post("/api/run", json={}, headers=h).json()["ok"]
+    for _ in range(400):
+        if not c.get("/api/run").json()["active"]:
+            break
+        __import__("time").sleep(0.05)
+    d = c.get("/api/tables/monthly/download?format=csv")
+    assert d.status_code == 200 and d.text.splitlines()[0].startswith("month,")
+    # saving a node as a template turns its input into a parameter
+    t = c.post("/api/templates/save", json={"node": "charts/by_category.yaml", "name": "category bars"}, headers=h).json()
+    assert t["id"] == "templates/category_bars.chart.yaml" and t["params"][0]["name"] == "table"
+    n = c.post("/api/templates/use", json={"template": t["id"], "name": "fc", "params": {"table": "forecast"}}, headers=h).json()
+    assert n["id"] == "charts/fc.yaml"
+    c.post("/api/home/forget", json={"path": str(proj.root)}, headers=h)
+    assert [x["name"] for x in c.get("/api/home").json()["projects"]] == ["Blank one"]
+
+
+def test_uv_lock_is_saved_automatically(proj):
+    (proj.root / "uv.lock").write_text("version = 1\n")
+    from plano import changes
+    assert all(i["path"] != "uv.lock" for g in changes.changes(proj)["groups"] for i in g["items"])
+    changes.commit(proj, ["steps/monthly.sql"], "Start")
+    assert "uv.lock" in gitutil._git(proj.root, "ls-files")
+
+
+def test_rename_and_run_modes(proj):
+    from plano.project import downstream, rename_node
+    assert downstream(proj, ["steps/monthly.sql"]) == ["charts/by_category.yaml", "charts/sales_forecast.yaml",
+                                                      "exports/forecast_for_finance.yaml", "steps/forecast.py",
+                                                      "steps/monthly.sql"]
+    proj.save_layout({"positions": {"steps/monthly.sql": {"x": 1, "y": 2}}})
+    assert rename_node(proj, "steps/monthly.sql", "Per Month") == "steps/per_month.sql"
+    p = Project(proj.root)
+    assert p.nodes["steps/per_month.sql"].outputs == ["per_month"]
+    assert p.nodes["steps/forecast.py"].inputs == ["per_month"]
+    assert p.nodes["charts/by_category.yaml"].inputs == ["per_month"]
+    assert not p.problems() and "steps/per_month.sql" in p.layout()["positions"]
+    with pytest.raises(ValueError):
+        rename_node(p, "steps/forecast.py", "clean_sales")  # another node makes that table
+    lake = Lake(p.lake_url)
+    assert run(p, lake)["ok"]
+    rec = run(p, lake, ["steps/per_month.sql"], only=True)
+    assert list(rec["nodes"]) == ["steps/per_month.sql"]
+    rec = run(p, lake, ["steps/per_month.sql"], downstream=True)
+    assert "exports/forecast_for_finance.yaml" in rec["nodes"] and "sources/vendas.yaml" in rec["nodes"]
+
+
+def test_chart_aggregation_and_clean_settings(proj):
+    from plano.server import clean_chart
+    assert clean_chart({"title": "t", "table": "x", "mark": "table", "x": "a", "y": "b", "sum": True, "limit": 10}) == \
+        {"title": "t", "table": "x", "mark": "table", "limit": 10}
+    assert clean_chart({"mark": "line", "x": "a", "y": "b", "sum": True, "sort": "x", "limit": 5}) == \
+        {"mark": "line", "x": "a", "y": "b", "agg": "sum"}
+    c = TestClient(create_app(proj.root), headers={"X-Plano": "1"})
+    run(proj, Lake(proj.lake_url))
+    r = c.put("/api/node-config", json={"id": "charts/by_category.yaml",
+                                        "config": {"table": "monthly", "mark": "bar", "x": "category", "y": "units", "agg": "avg", "limit": 9}})
+    assert r.status_code == 200, r.text
+    text = (proj.root / "charts/by_category.yaml").read_text()
+    assert "agg: avg" in text and "limit" not in text
+    r = c.get("/api/charts/by_category").json()
+    assert len(r["rows"]) == 3 and r["columns"][1]["name"] == "units"
+    c.put("/api/node-config", json={"id": "charts/by_category.yaml",
+                                    "config": {"table": "monthly", "mark": "bar", "x": "category", "agg": "count"}})
+    assert c.get("/api/charts/by_category").json()["columns"][1]["name"] == "count"
+    r = c.post("/api/templates/save", json={"node": "steps/monthly.sql", "name": "monthly_tpl", "dry": True}).json()
+    assert "{{table}}" in r["text"] and not (proj.root / "templates/monthly_tpl.sql").exists()
+    r = c.post("/api/templates/save", json={"node": "steps/monthly.sql", "name": "monthly_raw", "param": False, "dry": True}).json()
+    assert "{{table}}" not in r["text"] and r["params"] == []

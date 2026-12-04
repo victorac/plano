@@ -31,7 +31,7 @@ llm:
 params: {{}}
 """
 
-GITIGNORE = ".lake/\n.plano/\n.venv/\n__pycache__/\n"
+GITIGNORE = ".lake/\n.plano/\n.venv/\n__pycache__/\noutput/\n"
 
 
 def init(root: Path, name: str | None = None) -> None:
@@ -40,7 +40,7 @@ def init(root: Path, name: str | None = None) -> None:
         raise FileExistsError(f"{root} already has a plano.yaml")
     name = name or root.resolve().name
     slug = "".join(c if c.isalnum() else "-" for c in name.lower()).strip("-") or "project"
-    for d in ("sources", "steps", "views", "data"):
+    for d in ("sources", "steps", "charts", "exports", "templates", "data"):
         (root / d).mkdir(exist_ok=True)
     (root / "plano.yaml").write_text(PLANO_YAML.format(name=name, slug=slug))
     (root / "pyproject.toml").write_text(PYPROJECT.format(slug=slug))
@@ -105,7 +105,13 @@ def run(ctx):
     hist = m[["month", "store", "category", "units"]].assign(kind="actual")
     return pd.concat([hist, fc.assign(kind="forecast")], ignore_index=True)
 ''',
-    "library/top_n_per_group.sql": """-- The top N rows of a table within each group, by a measure.
+    "exports/forecast_for_finance.yaml": """description: The forecast as an Excel file for the finance team
+table: forecast
+format: xlsx
+path: output/forecast.xlsx
+sheet: Forecast
+""",
+    "templates/top_n_per_group.sql": """-- The top N rows of a table within each group, by a measure.
 -- param table: table to rank
 -- param group: column to group by = category
 -- param measure: column to rank by = revenue
@@ -114,20 +120,20 @@ def run(ctx):
 select * from {{table}}
 qualify row_number() over (partition by {{group}} order by {{measure}} desc) <= {{n}}
 """,
-    "views/sales_forecast.yaml": """title: Units sold and forecast, all stores
+    "charts/sales_forecast.yaml": """title: Units sold and forecast, all stores
 table: forecast
 mark: line
 x: month
 y: units
 color: kind
-sum: true        # add up over the other columns (store, category)
+agg: sum         # sum, avg, count, min, max or median of y, grouped by x, color and fx
 """,
-    "views/by_category.yaml": """title: Revenue by category
+    "charts/by_category.yaml": """title: Revenue by category
 table: monthly
 mark: bar
 x: category
 y: revenue
-sum: true
+agg: sum
 """,
 }
 
@@ -164,8 +170,8 @@ def example_workbook(path: Path, seed: int = 42) -> None:
         xw.sheets["Vendas"]["A1"] = "Relatório de vendas mensais - exportado do ERP"
 
 
-def init_example(root: Path) -> None:
-    init(root, "Retail example")
+def init_example(root: Path, name: str | None = None) -> None:
+    init(root, name or "Retail example")
     for rel, text in EXAMPLE_FILES.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text)

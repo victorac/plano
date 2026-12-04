@@ -11,7 +11,7 @@ import secrets
 import time
 from pathlib import Path
 
-from .project import Project, is_node_path, parse_node
+from .project import Project, is_node_path, parse_node, template_kind
 
 EDITABLE = ("plano.yaml", "pyproject.toml")
 
@@ -25,10 +25,10 @@ def _dir(project: Project) -> Path:
 def check_path(project: Project, rel: str) -> str:
     rel = Path(rel).as_posix().lstrip("./")
     project.safe_path(rel)
-    lib = rel.startswith("library/") and Path(rel).suffix in (".sql", ".py") and len(Path(rel).parts) == 2
-    if not (is_node_path(rel) or lib or rel in EDITABLE):
-        raise ValueError(f"{rel}: only node files (sources/*.yaml, steps/*.sql|py|yaml, views/*.yaml), "
-                         "library/*.sql|py, plano.yaml and pyproject.toml can be changed here")
+    tpl = rel.startswith("templates/") and template_kind(rel) is not None and len(Path(rel).parts) == 2
+    if not (is_node_path(rel) or tpl or rel in EDITABLE):
+        raise ValueError(f"{rel}: only node files (sources/, steps/, charts/, exports/), templates/, "
+                         "plano.yaml and pyproject.toml can be changed here")
     return rel
 
 

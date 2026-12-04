@@ -1,4 +1,4 @@
-"""plano: init | open | run | status | lake push/pull"""
+"""plano: home (default) | init | open | run | status | lake push/pull"""
 
 import argparse
 import sys
@@ -24,7 +24,11 @@ def _cloud_lake(project: Project, url: str | None) -> Lake:
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="plano", description=__doc__)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("home", help="the project list (the default)")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-browser", action="store_true")
 
     p = sub.add_parser("init", help="create a project")
     p.add_argument("path", nargs="?", default=".")
@@ -50,22 +54,34 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--to", help="cloud lake URL (default: cloud.lake in plano.yaml)")
 
     a = ap.parse_args(argv)
+    if a.cmd is None:
+        a = ap.parse_args(["home", *(argv if argv is not None else sys.argv[1:])])
 
     if a.cmd == "init":
         root = Path(a.path)
         (scaffold.init_example if a.example else scaffold.init)(root)
+        from . import home
+        home.remember(root)
         print(f"created {'the ' + a.example + ' example' if a.example else 'a project'} in {root.resolve()}")
         print(f"next: plano open {a.path}")
-    elif a.cmd == "open":
+    elif a.cmd in ("open", "home"):
         import uvicorn
 
+        from . import home
         from .server import create_app
-        project = Project(a.path)
         url = f"http://127.0.0.1:{a.port}"
-        print(f"Plano: {project.name} at {url}")
+        if a.cmd == "open":
+            project = Project(a.path)
+            home.remember(project.root)
+            print(f"Plano: {project.name} at {url}")
+            app = create_app(project.root)
+        else:
+            print(f"Plano at {url}")
+            url += "/#/home"
+            app = create_app(None)
         if not a.no_browser:
             webbrowser.open(url)
-        uvicorn.run(create_app(project.root), host="127.0.0.1", port=a.port, log_level="warning")
+        uvicorn.run(app, host="127.0.0.1", port=a.port, log_level="warning")
     elif a.cmd == "run":
         project = Project(a.path)
 
