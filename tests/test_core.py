@@ -84,9 +84,17 @@ def test_proposal_accept_commits(proj):
     s = proposals.summary(proj, prop)
     assert s["proposed"][0]["change"] == "add" and s["proposed"][0]["inputs"] == ["clean_sales"]
     assert "+-- inputs: clean_sales" in proposals.diff(prop)[0]["diff"]
-    head = proposals.accept(proj, prop["id"])
-    assert head and gitutil.log(proj.root)[0]["message"] == "Add top products"
-    assert (proj.root / "steps/top.sql").exists() and not proposals.pending(proj)
+    paths = proposals.accept(proj, prop["id"])
+    assert paths == ["steps/top.sql"] and (proj.root / "steps/top.sql").exists() and not proposals.pending(proj)
+    from plano import changes
+    ch = changes.changes(Project(proj.root))
+    item = ch["groups"][0]["items"][0]
+    assert item["by_assistant"] and item["status"] == "added" and "Reads clean_sales" in item["summary"]
+    assert changes.suggest_message(Project(proj.root), ["steps/top.sql"]) == "Add top products"
+    head = changes.commit(Project(proj.root), ["steps/top.sql"], "Add top products")
+    hist = changes.history(Project(proj.root))
+    assert head and hist[0]["message"] == "Add top products" and hist[0]["assistant"]
+    assert not changes.assistant_paths(proj)
     with pytest.raises(ValueError):
         proposals.create(proj, "x", [{"path": "../evil.py", "content": ""}])
 
@@ -162,3 +170,31 @@ def test_edit_inputs():
     py = 'inputs = ["a"]\noutputs = ["y"]\ndef run(ctx): pass\n'
     assert parse_node("steps/y.py", edit_inputs("steps/y.py", py, add="b")).inputs == ["a", "b"]
     assert parse_node("views/v.yaml", edit_inputs("views/v.yaml", "title: T\n", add="a")).inputs == ["a"]
+
+
+def test_library_steps(proj):
+    (proj.root / "library").mkdir(exist_ok=True)
+    (proj.root / "library/top_n.sql").write_text(
+        "-- Keep the top N rows of a measure within each group\n"
+        "-- param table: input table\n-- param n: rows to keep = 5\n"
+        "-- inputs: {{table}}\n"
+        "select * from (select *, row_number() over (partition by {{group}} order by {{measure}} desc) as rank\n"
+        "from {{table}}) where rank <= {{n}}\n")
+    p = Project(proj.root)
+    lib = p.library()[0]
+    assert [x["name"] for x in lib["params"]] == ["table", "group", "measure", "n"]
+    assert lib["params"][3]["default"] == "5" and lib["doc"].startswith("Keep the top")
+    (proj.root / "steps/top_stores.yaml").write_text(
+        "uses: library/top_n.sql\nparams: {table: monthly, group: category, measure: revenue, n: 2}\n")
+    p = Project(proj.root)
+    n = p.nodes["steps/top_stores.yaml"]
+    assert (n.kind, n.inputs, n.outputs) == ("sql", ["monthly"], ["top_stores"])
+    rec = run(p, Lake(p.lake_url))
+    assert rec["ok"], rec
+    assert Lake(p.lake_url).manifest()["tables"]["top_stores"]["rows"] == 3 * 2  # top 2 rows in each of 3 categories
+    # editing the library step makes the node stale
+    (proj.root / "library/top_n.sql").write_text((proj.root / "library/top_n.sql").read_text() + "\n")
+    p = Project(proj.root)
+    assert node_status(p, Lake(p.lake_url).manifest()["tables"])["steps/top_stores.yaml"] == "stale"
+    (proj.root / "steps/bad.yaml").write_text("uses: library/top_n.sql\nparams: {table: monthly}\n")
+    assert "missing parameter" in Project(proj.root).nodes["steps/bad.yaml"].error

@@ -67,3 +67,31 @@ class Tables:
         if sample_rows:
             out["sample"] = self.query(f'select * from "{name}" using sample {int(sample_rows)} rows', sample_rows)["rows"]
         return out
+
+    def page(self, name: str, offset: int = 0, limit: int = 50, where: str | None = None,
+             order: str | None = None, desc: bool = False) -> dict:
+        """One page of a table, optionally filtered (a SQL condition) and sorted."""
+        if name not in self.tables:
+            raise KeyError(f"no table '{name}' in the lake (run the node that produces it)")
+        self._load(name)
+        cond = f" where {where}" if where and where.strip() else ""
+        total = self.con.sql(f'select count(*) from "{name}"{cond}').fetchall()[0][0]
+        cols = [c[0] for c in self.con.sql(f'select * from "{name}" limit 0').description]
+        sort = f' order by "{order}" {"desc" if desc else "asc"} nulls last' if order in cols else ""
+        df = self.con.sql(f'select * from "{name}"{cond}{sort} limit {int(limit)} offset {int(offset)}').df()
+        out = rows(df)
+        out.update(total=total, offset=offset, limit=limit, table_rows=self.tables[name]["rows"])
+        return out
+
+    def stats(self, name: str) -> list[dict]:
+        """Per-column type, distinct count, nulls and range, for table headers."""
+        if name not in self.tables:
+            raise KeyError(name)
+        self._load(name)
+        out = []
+        for r in self.con.sql(f'summarize "{name}"').df().to_dict(orient="records"):
+            out.append({"name": r["column_name"], "type": r["column_type"],
+                        "distinct": int(r["approx_unique"]) if r["approx_unique"] == r["approx_unique"] else None,
+                        "nulls": str(r["null_percentage"]), "min": None if r["min"] is None else str(r["min"]),
+                        "max": None if r["max"] is None else str(r["max"])})
+        return out

@@ -11,6 +11,8 @@ export interface PNode {
   config: Record<string, any>;
   error: string | null;
   runs_on: string;
+  uses: string | null;
+  params: Record<string, any>;
   state: State;
   problems: string[];
   rows: Record<string, number>;
@@ -30,6 +32,17 @@ export interface ProposalSummary {
   proposed: ProposedNode[];
 }
 
+export interface GitInfo {
+  repo: boolean;
+  branch?: string;
+  head?: string | null;
+  changed?: string[];
+  remote?: boolean;
+  upstream?: string | null;
+  ahead?: number;
+  behind?: number;
+}
+
 export interface ProjectData {
   name: string;
   root: string;
@@ -40,15 +53,74 @@ export interface ProjectData {
   edges: { source: string; target: string; table: string }[];
   layout: { positions: Record<string, { x: number; y: number }> };
   proposals: ProposalSummary[];
-  git: { repo: boolean; branch?: string; head?: string | null; changed?: string[] };
+  git: GitInfo;
   running: boolean;
+  editor: string | null;
 }
 
 export interface TableData {
   columns: { name: string; type: string }[];
   rows: any[][];
   total?: number;
+  offset?: number;
+  limit?: number;
   truncated?: boolean;
+}
+
+export interface ColumnStats {
+  name: string;
+  type: string;
+  distinct: number | null;
+  nulls: string;
+  min: string | null;
+  max: string | null;
+}
+
+export interface FileEntry {
+  path: string;
+  dir: boolean;
+  git: "added" | "modified" | "deleted" | null;
+  node: boolean;
+  size: number | null;
+}
+
+export interface LibraryStep {
+  id: string;
+  name: string;
+  kind: "sql" | "python";
+  doc: string;
+  params: { name: string; description: string; default: string | null }[];
+  used_by: string[];
+}
+
+export interface ChangeItem {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  by_assistant: boolean;
+  summary: string;
+  label?: string;
+  default?: boolean;
+  node?: { id: string; name: string; kind: Kind; outputs: string[]; state: State | null };
+}
+
+export interface Changes {
+  repo: boolean;
+  branch?: string;
+  head?: string | null;
+  remote?: boolean;
+  upstream?: string | null;
+  ahead?: number;
+  behind?: number;
+  groups: { id: string; title: string; items: ChangeItem[] }[];
+}
+
+export interface Commit {
+  hash: string;
+  message: string;
+  author: string;
+  date: string;
+  assistant: boolean;
+  pushed: boolean | null;
 }
 
 export interface ChatEvent {
@@ -62,6 +134,7 @@ export interface ChatEvent {
   files?: string[];
   path?: string;
   ok?: boolean;
+  context?: string[];
 }
 
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
@@ -86,6 +159,8 @@ export const api = {
   put: <T,>(url: string, body: unknown) => req<T>("PUT", url, body),
   del: <T,>(url: string) => req<T>("DELETE", url),
 };
+
+export const q = encodeURIComponent;
 
 /** POST and read newline-delimited JSON events as they arrive. */
 export async function stream(url: string, body: unknown, onEvent: (e: any) => void) {
@@ -117,4 +192,26 @@ export async function stream(url: string, body: unknown, onEvent: (e: any) => vo
   }
 }
 
-export const KIND_LABEL: Record<Kind, string> = { source: "Source", sql: "SQL", python: "Python", view: "View" };
+export const KIND_LABEL: Record<Kind, string> = { source: "Source", sql: "SQL", python: "Python", view: "Chart" };
+export const STATE_LABEL: Record<State, string> = { new: "not run yet", stale: "needs run", fresh: "up to date", error: "problem" };
+
+export function nodeTitle(n: { name: string; doc?: string; kind?: Kind; config?: any }) {
+  if (n.kind === "view" && n.config?.title) return n.config.title as string;
+  return n.name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+}
+
+export function langOf(path: string): "sql" | "python" | "yaml" | "text" {
+  if (path.endsWith(".sql")) return "sql";
+  if (path.endsWith(".py")) return "python";
+  if (/\.(ya?ml)$/.test(path)) return "yaml";
+  return "text";
+}
+
+export function timeAgo(d: string | number) {
+  const t = typeof d === "number" ? d * 1000 : Date.parse(d);
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+}

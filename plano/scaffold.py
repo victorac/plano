@@ -105,6 +105,15 @@ def run(ctx):
     hist = m[["month", "store", "category", "units"]].assign(kind="actual")
     return pd.concat([hist, fc.assign(kind="forecast")], ignore_index=True)
 ''',
+    "library/top_n_per_group.sql": """-- The top N rows of a table within each group, by a measure.
+-- param table: table to rank
+-- param group: column to group by = category
+-- param measure: column to rank by = revenue
+-- param n: how many rows per group = 5
+-- inputs: {{table}}
+select * from {{table}}
+qualify row_number() over (partition by {{group}} order by {{measure}} desc) <= {{n}}
+""",
     "views/sales_forecast.yaml": """title: Units sold and forecast, all stores
 table: forecast
 mark: line
@@ -158,6 +167,7 @@ def example_workbook(path: Path, seed: int = 42) -> None:
 def init_example(root: Path) -> None:
     init(root, "Retail example")
     for rel, text in EXAMPLE_FILES.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text)
     example_workbook(root / "data" / "vendas.xlsx")
     gitutil.commit(root, "Retail example project")

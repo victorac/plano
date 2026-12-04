@@ -1,7 +1,10 @@
 """The local server behind the canvas: project, runs, tables, assistant, Git."""
 
 import json
+import platform
 import queue
+import shutil
+import subprocess
 import threading
 from pathlib import Path
 
@@ -9,11 +12,11 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import gitutil, proposals, runner
+from . import changes, gitutil, proposals, runner
 from .agent import Agent
 from .data import Tables
 from .lake import Lake
-from .project import Project, edit_inputs, is_node_path, parse_node
+from .project import LIBRARY, Project, edit_inputs_any, is_node_path, library_params, parse_node
 
 WEB_DIST = Path(__file__).with_name("web_dist")
 
@@ -82,7 +85,8 @@ def create_app(root: Path, provider=None) -> FastAPI:
             "llm": {k: v for k, v in (p.config.get("llm") or {}).items() if "key" not in k},
             "nodes": nodes, "edges": p.edges(), "layout": p.layout(),
             "proposals": [proposals.summary(p, x) for x in proposals.pending(p)],
-            "git": gitutil.status(p.root), "running": state.active,
+            "git": {**gitutil.status(p.root), **(changes.sync_status(p) if gitutil.is_repo(p.root) else {})},
+            "running": state.active, "editor": p.config.get("editor"),
         }
 
     @app.put("/api/layout")
@@ -140,7 +144,7 @@ def create_app(root: Path, provider=None) -> FastAPI:
             rel = proposals.check_path(p, body["target"])
             f = p.safe_path(rel)
             kw = {"remove": body["table"]} if body.get("remove") else {"add": body["table"]}
-            f.write_text(edit_inputs(rel, f.read_text(), **kw))
+            f.write_text(edit_inputs_any(rel, f.read_text(), **kw))
             return {"ok": True}
         except Exception as e:
             bad(e)
@@ -190,7 +194,7 @@ def create_app(root: Path, provider=None) -> FastAPI:
         def work():
             try:
                 state.last = runner.run(project(), lake(), body.get("nodes") or None, bool(body.get("force")),
-                                        on_event=state.events.append)
+                                        on_event=state.events.append, only=bool(body.get("only")))
             except Exception as e:
                 state.events.append({"type": "run_finished", "ok": False, "error": str(e)})
             finally:
@@ -232,7 +236,7 @@ def create_app(root: Path, provider=None) -> FastAPI:
     @app.post("/api/proposals/{pid}/accept")
     def accept(pid: str):
         try:
-            return {"commit": proposals.accept(project(), pid)}
+            return {"paths": proposals.accept(project(), pid)}
         except Exception as e:
             bad(e, 409)
 
@@ -249,6 +253,7 @@ def create_app(root: Path, provider=None) -> FastAPI:
     @app.post("/api/chat")
     def chat(body: dict = Body(...)):
         text = (body.get("message") or "").strip()
+        ctx = body.get("context") or []
         if not text:
             raise HTTPException(400, "empty message")
         if not chat_lock.acquire(blocking=False):
@@ -257,7 +262,7 @@ def create_app(root: Path, provider=None) -> FastAPI:
 
         def work():
             try:
-                for ev in agent.send(text):
+                for ev in agent.send(text, ctx):
                     q.put(ev)
             finally:
                 chat_lock.release()
@@ -299,6 +304,172 @@ def create_app(root: Path, provider=None) -> FastAPI:
             return {"copied": lake(p).copy_to(Lake(url)), "to": url}
         except Exception as e:
             bad(e)
+
+    # files, library, review
+    @app.get("/api/files")
+    def files():
+        return changes.file_tree(project())
+
+    @app.post("/api/open")
+    def open_file(body: dict = Body(...)):
+        """Open a project file in the user's editor (`editor` in plano.yaml, else VS Code, else the OS)."""
+        p = project()
+        f = p.safe_path(body["path"])
+        cmd = p.config.get("editor")
+        if cmd:
+            args = [*cmd.split(), str(f)]
+        elif shutil.which("code"):
+            args = ["code", "--goto", f"{f}:{int(body.get('line') or 1)}"] if f.is_file() else ["code", str(f)]
+        else:
+            args = {"Darwin": ["open"], "Windows": ["cmd", "/c", "start", ""]}.get(platform.system(), ["xdg-open"]) + [str(f)]
+        try:
+            subprocess.Popen(args, cwd=p.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            bad(e)
+        return {"ok": True, "with": args[0]}
+
+    @app.delete("/api/nodes")
+    def delete_node(id: str):
+        p = project()
+        if id not in p.nodes:
+            raise HTTPException(404, "no such node")
+        p.safe_path(id).unlink()
+        return {"ok": True}
+
+    @app.get("/api/tables/{name}/page")
+    def table_page(name: str, offset: int = 0, limit: int = 50, where: str | None = None,
+                   order: str | None = None, desc: bool = False):
+        try:
+            return Tables(lake()).page(name, offset, min(limit, 1000), where, order, desc)
+        except KeyError as e:
+            bad(e, 404)
+        except Exception as e:
+            bad(e)
+
+    @app.get("/api/tables/{name}/stats")
+    def table_stats(name: str):
+        try:
+            return Tables(lake()).stats(name)
+        except KeyError as e:
+            bad(e, 404)
+
+    @app.get("/api/library")
+    def library():
+        return project().library()
+
+    @app.post("/api/library/use")
+    def library_use(body: dict = Body(...)):
+        """Make a node from a library step: {step, name, params, copy}."""
+        p = project()
+        step = p.safe_path(body["step"])
+        name = body["name"].strip().lower().replace(" ", "_").replace("-", "_")
+        params = {k: v for k, v in (body.get("params") or {}).items() if v not in (None, "")}
+        if body.get("copy"):
+            from .project import render
+            rel = f"steps/{name}{step.suffix}"
+            try:
+                text = render(step.read_text(), params)
+            except KeyError as e:
+                bad(e)
+        else:
+            rel = f"steps/{name}.yaml"
+            import yaml
+            text = yaml.safe_dump({"description": body.get("description") or None,
+                                   "uses": body["step"], "params": params}, sort_keys=False, allow_unicode=True)
+            text = text.replace("description: null\n", "")
+        if (p.root / rel).exists() or any(n.name == name for n in p.nodes.values()):
+            raise HTTPException(409, f"a node named {name} already exists")
+        (p.root / rel).parent.mkdir(exist_ok=True)
+        (p.root / rel).write_text(text)
+        return {"id": rel}
+
+    @app.put("/api/node-params")
+    def node_params(body: dict = Body(...)):
+        """Set a library node's parameters: {id, params}."""
+        import yaml
+        p = project()
+        f = p.safe_path(body["id"])
+        if not (body["id"].startswith("steps/") and f.suffix == ".yaml" and f.exists()):
+            raise HTTPException(400, "not a library node")
+        cfg = yaml.safe_load(f.read_text()) or {}
+        params = {}
+        for k, v in (body.get("params") or {}).items():
+            if v in (None, ""):
+                continue
+            try:
+                params[k] = yaml.safe_load(str(v)) if isinstance(v, str) and v.strip() else v
+            except Exception:
+                params[k] = v
+        cfg["params"] = params
+        f.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
+        return {"ok": True}
+
+    @app.post("/api/library/save")
+    def library_save(body: dict = Body(...)):
+        """Copy a SQL or Python node into the library: {node, name}."""
+        p = project()
+        node = p.nodes.get(body["node"])
+        if node is None or node.kind not in ("sql", "python") or node.uses:
+            raise HTTPException(400, "only SQL and Python nodes can be saved as library steps")
+        name = (body.get("name") or node.name).strip().lower().replace(" ", "_")
+        rel = f"{LIBRARY}/{name}{Path(node.id).suffix}"
+        if (p.root / rel).exists():
+            raise HTTPException(409, f"{rel} already exists")
+        (p.root / LIBRARY).mkdir(exist_ok=True)
+        (p.root / rel).write_text((p.root / node.id).read_text())
+        return {"id": rel, "params": library_params((p.root / rel).read_text())}
+
+    @app.get("/api/changes")
+    def get_changes():
+        return changes.changes(project())
+
+    @app.get("/api/changes/diff")
+    def get_diff(path: str):
+        try:
+            return changes.diff(project(), path)
+        except Exception as e:
+            bad(e)
+
+    @app.post("/api/changes/checks")
+    def get_checks(body: dict = Body(...)):
+        return changes.checks(project(), body.get("paths") or [])
+
+    @app.post("/api/changes/suggest")
+    def suggest(body: dict = Body(...)):
+        return {"message": changes.suggest_message(project(), body.get("paths") or [])}
+
+    @app.post("/api/changes/commit")
+    def do_commit(body: dict = Body(...)):
+        p = project()
+        try:
+            head = changes.commit(p, body.get("paths") or [], body.get("message") or "", body.get("details") or "")
+        except Exception as e:
+            bad(e)
+        pushed = None
+        if head and body.get("push"):
+            try:
+                pushed = changes.push(p)
+            except Exception as e:
+                return {"commit": head, "push_error": str(e)}
+        return {"commit": head, "pushed": pushed}
+
+    @app.post("/api/git/push")
+    def git_push():
+        try:
+            return {"result": changes.push(project())}
+        except Exception as e:
+            bad(e)
+
+    @app.post("/api/git/pull")
+    def git_pull():
+        try:
+            return {"result": changes.pull(project())}
+        except Exception as e:
+            bad(e)
+
+    @app.get("/api/history")
+    def get_history(path: str | None = None, n: int = 30):
+        return changes.history(project(), path, n)
 
     # the built UI
     if WEB_DIST.exists():

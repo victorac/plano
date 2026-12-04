@@ -34,6 +34,8 @@ def python_cmd(root: Path) -> list[str]:
 def execute(project: Project, node: Node, lake: Lake, tables: dict, *, code: str | None = None,
             dry: bool = False, params: dict | None = None, timeout: int = 3600) -> dict:
     """Run one node in a subprocess. Returns {ok, outputs | error, seconds, log}."""
+    if code is None and node.uses:
+        code = project.code(node)
     with tempfile.TemporaryDirectory() as tmp:
         res_path = Path(tmp) / "result.json"
         req = {
@@ -78,7 +80,10 @@ def node_status(project: Project, tables: dict, problems: dict | None = None) ->
 
 
 def run(project: Project, lake: Lake, targets: list[str] | None = None, force: bool = False,
-        params: dict | None = None, on_event: Callable[[dict], None] = lambda e: None) -> dict:
+        params: dict | None = None, on_event: Callable[[dict], None] = lambda e: None,
+        only: bool = False) -> dict:
+    """Run stale nodes in dependency order: all, or the targets and their upstream.
+    With only=True, just the targets (always rerun; their inputs must be built)."""
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(2)
     m = lake.manifest()
     tables = m["tables"]
@@ -89,7 +94,7 @@ def run(project: Project, lake: Lake, targets: list[str] | None = None, force: b
     prod = project.producers()
     on_event({"type": "run_started", "run": run_id})
 
-    for nid in project.order(targets):
+    for nid in (targets if only and targets else project.order(targets)):
         node = project.nodes[nid]
         if node.kind == "view":
             continue
@@ -106,7 +111,7 @@ def run(project: Project, lake: Lake, targets: list[str] | None = None, force: b
                        else {"status": "error", "error": f"source file not found: {node.config.get('path')}"})
             elif fp is None:
                 res = {"status": "error", "error": "an input has not been built"}
-            elif not force and all(tables.get(o, {}).get("fingerprint") == fp for o in node.outputs):
+            elif not force and not only and all(tables.get(o, {}).get("fingerprint") == fp for o in node.outputs):
                 res = {"status": "skipped", "note": "up to date"}
             else:
                 on_event({"type": "node_started", "node": nid})

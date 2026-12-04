@@ -44,6 +44,10 @@ A project is a folder of node files. Every node's outputs are Parquet tables in 
 - views/<name>.yaml: a chart or table for the user. Keys: title, table, mark (line | bar | dot | area | table),
   x, y, color (optional), sum (true to add up y over the other columns), limit (rows for mark: table).
 
+- steps/<name>.yaml: a node made from a reusable library step: `uses: library/<step>.sql` (or .py) and
+  `params: {...}`. Library steps (library/*.sql|py) are templates with {{param}} placeholders and header lines
+  `-- param <name>: <description> = <default>`. Prefer an existing library step when one fits (list_library).
+
 Table names: lowercase letters, digits and underscores. Prefer SQL for cleaning, joining and aggregating;
 Python for modelling, forecasting and anything SQL can't do. Keep nodes small and single-purpose so the canvas
 stays readable. Messy spreadsheets (title rows, totals rows, Portuguese headers, dd/mm/yyyy dates, decimal
@@ -72,6 +76,8 @@ TOOLS = [
     {"name": "try_node", "description": "Run a node file's proposed content against the current lake without saving anything. Returns a preview of its outputs, or the error.",
      "input_schema": {"type": "object", "properties": {"path": {"type": "string", "description": "e.g. steps/clean.sql"},
                                                        "content": {"type": "string"}}, "required": ["path", "content"]}},
+    {"name": "list_library", "description": "Reusable steps in the project's library, with their parameters and where they are used.",
+     "input_schema": {"type": "object", "properties": {}}},
     {"name": "propose_changes", "description": "Propose new or changed files for the user to review. Give whole file contents; content null deletes the file.",
      "input_schema": {"type": "object", "properties": {
          "message": {"type": "string", "description": "commit message"},
@@ -209,7 +215,7 @@ class Agent:
             return Tables(lake).query(args["sql"], 50), None
         if name == "try_node":
             rel = proposals.check_path(project, args["path"])
-            node = parse_node(rel, args["content"])
+            node = parse_node(rel, args["content"], project.root)
             if node.error:
                 return {"ok": False, "error": node.error}, None
             missing = [t for t in node.inputs if t not in tables]
@@ -219,7 +225,8 @@ class Agent:
                 return {"ok": True, "note": "views are not run; the table exists"}, None
             if node.kind == "source":
                 node.config = __import__("yaml").safe_load(args["content"]) or {}
-            out = runner.execute(project, node, lake, tables, code=args["content"], dry=True, timeout=600)
+            code = project.code(node) if node.uses else args["content"]
+            out = runner.execute(project, node, lake, tables, code=code, dry=True, timeout=600)
             res = {k: out.get(k) for k in ("ok", "outputs", "error", "seconds")}
             if out.get("log"):
                 res["log"] = out["log"][-2000:]
@@ -227,6 +234,8 @@ class Agent:
                 for o in res["outputs"].values():
                     o.pop("rows", None)
             return res, {"type": "try", "path": rel, "ok": out["ok"], "error": out.get("error")}
+        if name == "list_library":
+            return project.library(), None
         if name == "propose_changes":
             prop = proposals.create(project, args.get("message", ""), args.get("files", []))
             return {"proposal": prop["id"], "status": "waiting for the user to review"}, \
@@ -234,12 +243,14 @@ class Agent:
                  "files": [f["path"] for f in prop["files"]]}
         raise ValueError(f"unknown tool {name}")
 
-    def send(self, text: str) -> Iterator[dict]:
-        """Run the loop for one user message, yielding UI events."""
-        ev = {"type": "user", "text": text}
+    def send(self, text: str, context: list[str] | None = None) -> Iterator[dict]:
+        """Run the loop for one user message, yielding UI events. context: node ids or
+        file paths the user pointed at (the selected node, @-mentions)."""
+        ev = {"type": "user", "text": text, "context": context or []}
         self.transcript.append(ev)
         yield ev
-        self.messages.append({"role": "user", "content": [{"type": "text", "text": text}]})
+        note = f"\n\n(The user is pointing at: {', '.join(context)})" if context else ""
+        self.messages.append({"role": "user", "content": [{"type": "text", "text": text + note}]})
         try:
             for _ in range(MAX_TURNS):
                 blocks = self.provider.complete(SYSTEM, self.messages, TOOLS)

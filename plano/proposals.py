@@ -11,7 +11,6 @@ import secrets
 import time
 from pathlib import Path
 
-from . import gitutil
 from .project import Project, is_node_path, parse_node
 
 EDITABLE = ("plano.yaml", "pyproject.toml")
@@ -26,9 +25,10 @@ def _dir(project: Project) -> Path:
 def check_path(project: Project, rel: str) -> str:
     rel = Path(rel).as_posix().lstrip("./")
     project.safe_path(rel)
-    if not (is_node_path(rel) or rel in EDITABLE):
-        raise ValueError(f"{rel}: the assistant may only change node files "
-                         "(sources/*.yaml, steps/*.sql, steps/*.py, views/*.yaml), plano.yaml and pyproject.toml")
+    lib = rel.startswith("library/") and Path(rel).suffix in (".sql", ".py") and len(Path(rel).parts) == 2
+    if not (is_node_path(rel) or lib or rel in EDITABLE):
+        raise ValueError(f"{rel}: only node files (sources/*.yaml, steps/*.sql|py|yaml, views/*.yaml), "
+                         "library/*.sql|py, plano.yaml and pyproject.toml can be changed here")
     return rel
 
 
@@ -67,7 +67,7 @@ def summary(project: Project, prop: dict) -> dict:
             continue
         touched.append(f["path"])
         if f["new"] is not None:
-            n = parse_node(f["path"], f["new"]).to_dict()
+            n = parse_node(f["path"], f["new"], project.root).to_dict()
             n["change"] = "add" if f["old"] is None else "edit"
             new_nodes.append(n)
         else:
@@ -86,7 +86,8 @@ def diff(prop: dict) -> list[dict]:
     return out
 
 
-def accept(project: Project, pid: str) -> str | None:
+def accept(project: Project, pid: str) -> list[str]:
+    """Apply a proposal's files. They become ordinary changes, saved with the commit flow."""
     prop = get(project, pid)
     for f in prop["files"]:
         p = project.safe_path(f["path"])
@@ -101,7 +102,10 @@ def accept(project: Project, pid: str) -> str | None:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(f["new"])
     reject(project, pid)
-    return gitutil.commit(project.root, prop["message"], [f["path"] for f in prop["files"]])
+    paths = [f["path"] for f in prop["files"]]
+    from .changes import mark_assistant
+    mark_assistant(project, paths, prop["message"])
+    return paths
 
 
 def reject(project: Project, pid: str) -> None:
