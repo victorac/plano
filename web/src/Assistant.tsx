@@ -82,13 +82,19 @@ export function Assistant({
   onClose,
   selected,
   inCanvas,
+  embedded,
+  thread = "project",
 }: {
   project: ProjectData;
   prefill: string;
   context: string[];
-  onClose: () => void;
+  onClose?: () => void;
   selected: string | null;
   inCanvas?: boolean;
+  /** Part of a page (the full-screen node), not a floating window. */
+  embedded?: string;
+  /** Which conversation: "project", or a node id. */
+  thread?: string;
 }) {
   const app = useApp();
   const [events, setEvents] = useState<ChatEvent[]>([]);
@@ -99,15 +105,15 @@ export function Assistant({
   const input = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
-    api.get<{ events: ChatEvent[]; busy: boolean }>("/api/chat").then((r) => {
+    api.get<{ events: ChatEvent[]; busy: boolean }>(`/api/chat?thread=${encodeURIComponent(thread)}`).then((r) => {
       setEvents(r.events);
       setBusy(r.busy);
     });
-  }, []);
+  }, [thread]);
   useEffect(() => {
     setText(prefill);
     setCtx(context.length ? context : selected ? [selected] : []);
-    input.current?.focus();
+    if (!embedded) input.current?.focus();
   }, [prefill, context.join()]);
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
@@ -119,7 +125,7 @@ export function Assistant({
     setText("");
     setBusy(true);
     try {
-      await stream("/api/chat", { message: msg, context: ctx }, (e: ChatEvent) => {
+      await stream("/api/chat", { message: msg, context: ctx, thread }, (e: ChatEvent) => {
         if (e.type === "done") return;
         setEvents((ev) => [...ev, e]);
         if (e.type === "proposal") app.refresh();
@@ -139,18 +145,29 @@ export function Assistant({
   };
   const model = project.llm.model ?? "default model";
   return (
-    <section className={`assistant ${inCanvas ? "in-canvas" : ""}`} aria-label="Assistant" onKeyDown={(e) => e.key === "Escape" && onClose()}>
-      <header>
+    <section className={`assistant ${inCanvas ? "in-canvas" : ""} ${embedded ? "embedded" : ""}`} aria-label="Assistant" onKeyDown={(e) => e.key === "Escape" && onClose?.()}>
+      {!embedded && <header>
         <Icon name="spark" />
-        <b className="grow">Assistant</b>
+        <b>Assistant</b>
+        <span className="muted grow small">· whole project</span>
         <span className="muted small" title={`${project.llm.provider ?? "anthropic"} · ${model} (plano.yaml)`}>
           {model}
         </span>
-        <IconButton icon="edit" label="New conversation" disabled={busy} onClick={() => api.del("/api/chat").then(() => setEvents([]))} />
-        <IconButton icon="down" label="Hide (Esc)" onClick={onClose} />
-      </header>
+        <IconButton icon="edit" label="New conversation" disabled={busy} onClick={() => api.del(`/api/chat?thread=${encodeURIComponent(thread)}`).then(() => setEvents([]))} />
+        {onClose && <IconButton icon="down" label="Hide (Esc)" onClick={onClose} />}
+      </header>}
       <div className="chat-log">
-        {!events.length && (
+        {!events.length && embedded && (
+          <div className="chat-empty compact">
+            <span className="muted small">Ask about {embedded}, or describe a change. </span>
+            {["Explain what it does", "Check its output for problems", "Make it faster"].map((s) => (
+              <button key={s} className="chip-btn" onClick={() => setText(s)}>
+                {s}
+              </button>
+            ))}
+          </div>
+        )}
+        {!events.length && !embedded && (
           <div className="chat-empty">
             <p>Describe what you need in your own words. The assistant looks at your data, writes and tests the steps, and shows you a proposal to accept.</p>
             <div className="suggestions">
@@ -217,29 +234,29 @@ export function Assistant({
             ))}
           </div>
         )}
-        <div className="composer">
+        <div className="composer" title={Number(project.llm.sample_rows ?? 20) ? `The assistant sees schemas and up to ${project.llm.sample_rows ?? 20} sample rows` : "The assistant sees schemas and statistics only"}>
           <textarea
             ref={input}
             value={text}
             aria-label="Message"
             placeholder="Ask for a change, or a question about your data…"
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              setText(e.target.value);
+              // grow with the text, up to five lines
+              e.target.style.height = "auto";
+              e.target.style.height = Math.min(e.target.scrollHeight, 110) + "px";
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 send();
               }
             }}
-            rows={2}
+            rows={1}
           />
-          <div className="row gap-s">
-            <span className="muted small grow">
-              {Number(project.llm.sample_rows ?? 20) ? `Sees schemas and up to ${project.llm.sample_rows ?? 20} sample rows` : "Sees schemas and statistics only"}
-            </span>
-            <button className="btn primary" onClick={send} disabled={busy || !text.trim()}>
-              Send
-            </button>
-          </div>
+          <button className="btn primary" onClick={send} disabled={busy || !text.trim()}>
+            Send
+          </button>
         </div>
       </div>
     </section>

@@ -262,7 +262,7 @@ export default function App() {
         {page ? (
           <main className="page-wrap">
             {page}
-            {assistant(false)}
+            {!route.startsWith("/node/") && assistant(false)}
           </main>
         ) : (
           <main className="workspace" style={{ gridTemplateColumns: `${showLeft ? leftW + "px " : ""}minmax(0, 1fr)${showRight ? " " + rightW + "px" : ""}` }}>

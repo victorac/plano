@@ -156,6 +156,9 @@ def test_server(proj):
     assert v["spec"]["mark"] == "line" and v["rows"]
     lines = [json.loads(x) for x in c.post("/api/chat", json={"message": "hi"}, headers=h).text.splitlines()]
     assert [e["type"] for e in lines] == ["user", "assistant", "done"]
+    # each node page has its own conversation, apart from the project's
+    assert c.get("/api/chat?thread=steps/monthly.sql").json()["events"] == []
+    assert len(c.get("/api/chat").json()["events"]) == 2
     r = c.post("/api/nodes", json={"kind": "sql", "name": "my step", "inputs": ["monthly"]}, headers=h)
     assert r.json()["id"] == "steps/my_step.sql"
     assert any(n["id"] == "steps/my_step.sql" for n in c.get("/api/project").json()["nodes"])

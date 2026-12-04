@@ -311,6 +311,8 @@ export function Canvas({
         proOptions={{ hideAttribution: true }}
         deleteKeyCode={["Backspace", "Delete"]}
         nodesConnectable
+        elevateNodesOnSelect={false}
+        elevateEdgesOnSelect={false}
       >
         <Background gap={20} size={1.2} color="#d3d3cc" />
         <Controls showInteractive={false} position="bottom-left" />

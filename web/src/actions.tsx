@@ -139,6 +139,7 @@ const RUN_WORD: Record<string, string> = { source: "Import", sql: "Run", python:
 export function RunButton({ node, project }: { node: PNode; project: ProjectData }) {
   const app = useApp();
   const [open, setOpen] = useState(false);
+  const [right, setRight] = useState(false);
   const word = RUN_WORD[node.kind] ?? "Run";
   const hasUp = node.inputs.length > 0;
   const hasDown = project.edges.some((e) => e.source === node.id);
@@ -154,13 +155,18 @@ export function RunButton({ node, project }: { node: PNode; project: ProjectData
       <button className="btn primary" disabled={project.running} onClick={() => go("update")} title={items[0][2]}>
         <Icon name="play" size={12} /> {word}
       </button>
-      <button className="btn primary caret" aria-label="More ways to run" aria-haspopup="menu" disabled={project.running} onClick={() => setOpen(true)}>
+      <button className="btn primary caret" aria-label="More ways to run" aria-haspopup="menu" disabled={project.running} onClick={(e) => {
+          // open toward whichever side has room
+          const r = (e.currentTarget.parentElement as HTMLElement).getBoundingClientRect();
+          setRight(r.left + 280 > innerWidth);
+          setOpen(true);
+        }}>
         <Icon name="down" size={14} />
       </button>
       {open && (
         <>
           <div className="menu-bg" onClick={() => setOpen(false)} />
-          <div role="menu" className="menu run-menu">
+          <div role="menu" className={`menu run-menu ${right ? "to-left" : ""}`}>
             {items.map(([m, label, hint]) => (
               <button key={m} role="menuitem" onClick={() => go(m)}>
                 <div>

@@ -168,8 +168,9 @@ def _clip(obj) -> str:
 
 
 class Agent:
-    def __init__(self, load_project: Callable[[], Project], provider=None):
+    def __init__(self, load_project: Callable[[], Project], provider=None, focus: str | None = None):
         self.load_project = load_project
+        self.focus = focus  # a node id: this conversation is about that node
         self._provider = provider
         self.messages: list[dict] = []   # model conversation (Anthropic block format)
         self.transcript: list[dict] = []  # what the UI shows
@@ -257,7 +258,9 @@ class Agent:
         self.messages.append({"role": "user", "content": [{"type": "text", "text": text + note}]})
         try:
             for _ in range(MAX_TURNS):
-                blocks = self.provider.complete(SYSTEM, self.messages, TOOLS)
+                system = SYSTEM + (f"\n\nThis conversation is about the node {self.focus}: keep to it and "
+                                   "the tables it reads and makes, unless the user asks otherwise." if self.focus else "")
+                blocks = self.provider.complete(system, self.messages, TOOLS)
                 self.messages.append({"role": "assistant", "content": blocks or [{"type": "text", "text": "…"}]})
                 results = []
                 for b in blocks:

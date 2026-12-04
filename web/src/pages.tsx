@@ -1,10 +1,11 @@
 import { renameNode, RunButton } from "./actions";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, nodeTitle, q, timeAgo, type ChangeItem, type Changes, type Commit, type HomeProject, type Kind, type ProjectData, type Template } from "./api";
+import { api, KIND_LABEL, nodeTitle, q, timeAgo, type ChangeItem, type Changes, type Commit, type HomeProject, type Kind, type PNode, type ProjectData, type Template } from "./api";
 import { CodeEditor, Diff } from "./code";
-import { ChartSettings, CodeSection, ExportSettings, openInEditor, RunLog, runNodes, useFile } from "./Inspector";
+import { CodeSection, NodeSettings, openInEditor, RunLog, runNodes, useFile } from "./Inspector";
 import { DataTable, DownloadMenu, downloadChart, ViewChart } from "./table";
-import { Empty, Icon, IconButton, KindTag, Section, StatePill, useApp } from "./ui";
+import { Assistant } from "./Assistant";
+import { Empty, Icon, IconButton, KindTag, Section, StatePill, useApp, useStored } from "./ui";
 
 function PageHead({ back = "#/", title, children }: { back?: string; title: React.ReactNode; children?: React.ReactNode }) {
   return (
@@ -20,10 +21,146 @@ function PageHead({ back = "#/", title, children }: { back?: string; title: Reac
 
 // ---------------------------------------------------------------- node, full screen
 
+type PaneDef = { key: string; title: React.ReactNode; meta?: React.ReactNode; actions?: React.ReactNode; body: React.ReactNode; min?: number };
+
+/** Two panes stacked in a column: drag the bar between them; collapse one and the other takes the space. */
+function VSplit({ id, top, bottom, ratio = 60 }: { id: string; top: PaneDef; bottom?: PaneDef; ratio?: number }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [r, setR] = useStored(`vsplit:${id}`, ratio);
+  const [shut, setShut] = useStored<string[]>(`vsplit:${id}:shut`, []);
+  const panes = bottom ? [top, bottom] : [top];
+  const open = (p: PaneDef) => !shut.includes(p.key);
+  const both = bottom && open(top) && open(bottom);
+  const rows = !bottom
+    ? "minmax(0, 1fr)"
+    : both
+      ? `minmax(${top.min ?? 120}px, ${r}fr) 10px minmax(${bottom.min ?? 120}px, ${100 - r}fr)`
+      : open(top)
+        ? "minmax(0, 1fr) 10px auto"
+        : open(bottom)
+          ? "auto 10px minmax(0, 1fr)"
+          : "auto 10px auto";
+  const pane = (p: PaneDef) => (
+    <section key={p.key} className={`vpane ${open(p) ? "open" : ""}`}>
+      <div className="vpane-head">
+        <button className="ibtn sm" aria-expanded={open(p)} aria-label={open(p) ? "Hide" : "Show"} onClick={() => setShut(open(p) ? [...shut, p.key] : shut.filter((k) => k !== p.key))}>
+          <Icon name={open(p) ? "down" : "chevron"} size={14} />
+        </button>
+        <div className="vpane-title">{p.title}</div>
+        {p.meta && <span className="sec-meta">{p.meta}</span>}
+        <span className="grow" />
+        {open(p) && p.actions}
+      </div>
+      {open(p) && <div className="vpane-body">{p.body}</div>}
+    </section>
+  );
+  return (
+    <div className="vsplit" ref={box} style={{ gridTemplateRows: rows }}>
+      {pane(panes[0])}
+      {bottom && (
+        <div
+          className={`hsplit ${both ? "" : "off"}`}
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize"
+          onPointerDown={(e) => both && ((e.target as HTMLElement).setPointerCapture(e.pointerId), document.body.classList.add("resizing-v"))}
+          onPointerMove={(e) => {
+            if (!both || !(e.buttons & 1) || !box.current) return;
+            const b = box.current.getBoundingClientRect();
+            setR(Math.round(Math.max(10, Math.min(90, ((e.clientY - b.top) / b.height) * 100))));
+          }}
+          onPointerUp={() => document.body.classList.remove("resizing-v")}
+        >
+          <span />
+        </div>
+      )}
+      {bottom && pane(bottom)}
+    </div>
+  );
+}
+
+/** The node's data as a pane: one tab per table it reads and per table it makes. */
+function useDataPane(node: PNode, project: ProjectData, version: string, extra?: PaneDef): PaneDef | null {
+  const tabs = [
+    ...node.inputs.map((t) => ({ t, io: "Input" })),
+    ...(node.kind === "export" ? [] : node.outputs.map((t) => ({ t, io: "Output" }))),
+  ];
+  const [cur, setCur] = useStored<string>(`${node.id}:page:tab`, "");
+  const pick = tabs.find((x) => `${x.io}:${x.t}` === cur) ?? (extra ? undefined : tabs.find((x) => x.io === "Output") ?? tabs[0]);
+  if (!pick && !extra) return null;
+  const extraTab = extra && (
+    <button role="tab" aria-selected={!pick} className={!pick ? "on" : ""} onClick={() => setCur("")}>
+      {extra.title}
+    </button>
+  );
+  if (!pick)
+    return {
+      ...extra!,
+      title: (
+        <div className="tabs" role="tablist" aria-label="View">
+          {extraTab}
+          {tabs.map((x) => (
+            <button key={x.io + x.t} role="tab" aria-selected={false} onClick={() => setCur(`${x.io}:${x.t}`)}>
+              {x.io} · <span className="mono">{x.t}</span>
+            </button>
+          ))}
+        </div>
+      ),
+    };
+  const rowsOf = (t: string) => project.nodes.find((n) => n.outputs.includes(t))?.rows[t];
+  const rows = rowsOf(pick.t);
+  return {
+    key: "data",
+    min: 200,
+    title: (
+      <div className="tabs" role="tablist" aria-label="Data">
+        {extraTab}
+        {tabs.map((x) => {
+          const r = rowsOf(x.t);
+          const on = x === pick;
+          return (
+            <button key={x.io + x.t} role="tab" aria-selected={on} className={on ? "on" : ""} onClick={() => setCur(`${x.io}:${x.t}`)}>
+              {node.kind === "export" ? "Exported" : x.io} · <span className="mono">{x.t}</span>
+              {r !== undefined && <span className="muted"> · {r.toLocaleString("en-US")}</span>}
+            </button>
+          );
+        })}
+      </div>
+    ),
+    actions: rows !== undefined ? <DownloadMenu table={pick.t} /> : undefined,
+    body: <DataTable key={pick.t} name={pick.t} version={pick.io === "Output" ? version : JSON.stringify(rows)} full pageSize={25} />,
+  };
+}
+
 export function NodePage({ id, project }: { id: string; project: ProjectData }) {
   const app = useApp();
-  const chartBox = useRef<HTMLDivElement>(null);
   const node = project.nodes.find((n) => n.id === id);
+  const version = node ? JSON.stringify(node.rows) + node.state + JSON.stringify(node.config) : "";
+  const chartBox = useRef<HTMLDivElement>(null);
+  const isChart = node?.kind === "chart";
+  const chartSrc = isChart ? node!.config?.table : null;
+  const chartPane: PaneDef | undefined = isChart
+    ? {
+        key: "data",
+        title: "Chart",
+        actions: (
+          <>
+            <button className="btn ghost sm" onClick={() => downloadChart(chartBox.current, node!.name, "png")}>
+              PNG
+            </button>
+            <button className="btn ghost sm" onClick={() => downloadChart(chartBox.current, node!.name, "svg")}>
+              SVG
+            </button>
+          </>
+        ),
+        body: (
+          <div className="pad" ref={chartBox}>
+            <ViewChart name={node!.name} height={460} version={version + JSON.stringify(project.nodes.find((n) => n.outputs.includes(chartSrc))?.rows)} />
+          </div>
+        ),
+      }
+    : undefined;
+  const data = useDataPane(node ?? ({ inputs: [], outputs: [], id } as any), project, version, chartPane);
   if (!node)
     return (
       <div className="page">
@@ -31,12 +168,31 @@ export function NodePage({ id, project }: { id: string; project: ProjectData }) 
         <Empty>This node no longer exists.</Empty>
       </div>
     );
-  const version = JSON.stringify(node.rows) + node.state + JSON.stringify(node.config);
-  const sec = (k: string) => `${node.id}:page:${k}`;
   const src = node.kind === "chart" ? node.config?.table : null;
   const srcRows = src ? JSON.stringify(project.nodes.find((n) => n.outputs.includes(src))?.rows) : "";
+  const last = node.last_run;
+  const log: PaneDef = {
+    key: "log",
+    min: 80,
+    title: <b>Run log</b>,
+    meta: last ? `${last.status}${last.seconds != null ? ` · ${last.seconds} s` : ""}${last.note ? ` · ${last.note}` : ""}` : "no runs yet",
+    body: <RunLog node={node} />,
+  };
+  const isCode = node.kind === "sql" || node.kind === "python";
+  const left =
+    node.kind === "chart" ? (
+      <VSplit id="chart" top={data!} />
+    ) : (
+      <VSplit id="data" ratio={75} top={data ?? log} bottom={data ? log : undefined} />
+    );
+  const top: PaneDef = isCode
+    ? { key: "code", min: 160, title: <b>Code</b>, meta: node.id.split("/").pop(), body: <CodeSection node={node} full /> }
+    : node.uses
+      ? { key: "settings", min: 160, title: <b>Template</b>, meta: node.uses, body: <CodeSection node={node} full /> }
+      : { key: "settings", min: 160, title: <b>{KIND_LABEL[node.kind]} settings</b>, body: <NodeSettings node={node} project={project} /> };
+
   return (
-    <div className="page">
+    <div className="page node-page">
       <PageHead
         title={
           <div className="row gap-s">
@@ -54,74 +210,28 @@ export function NodePage({ id, project }: { id: string; project: ProjectData }) 
         <button className="btn" onClick={() => openInEditor(node.id, app.toast)}>
           <Icon name="external" size={14} /> Open in editor
         </button>
-        <button className="btn" onClick={() => app.openAssistant(`About ${node.name}: `, [node.id])}>
-          <Icon name="spark" size={14} /> Ask
-        </button>
         <RunButton node={node} project={project} />
       </PageHead>
-      <div className="page-body node-body">
-        {node.doc && node.doc !== nodeTitle(node) && <p className="doc">{node.doc}</p>}
-        {node.problems.map((p) => (
-          <div key={p} className="alert">
-            {p}
-          </div>
-        ))}
-        {node.kind === "chart" && (
-          <div className="chart-page">
-            <Section
-              id={sec("chart")}
-              title="Chart"
-              defaultOpen
-              actions={
-                <>
-                  <button className="btn ghost sm" onClick={() => downloadChart(chartBox.current, node.name, "png")}>
-                    PNG
-                  </button>
-                  <button className="btn ghost sm" onClick={() => downloadChart(chartBox.current, node.name, "svg")}>
-                    SVG
-                  </button>
-                  {src && <DownloadMenu table={src} />}
-                </>
-              }
-            >
-              <div className="pad" ref={chartBox}>
-                <ViewChart name={node.name} height={460} version={version + srcRows} />
-              </div>
-            </Section>
-            <Section id={sec("settings")} title="Chart settings" defaultOpen>
-              <ChartSettings node={node} project={project} />
-            </Section>
-          </div>
-        )}
-        {node.kind === "export" && (
-          <Section id={sec("settings")} title="Export settings" defaultOpen>
-            <ExportSettings node={node} project={project} />
-          </Section>
-        )}
-        {(node.kind === "export" ? node.inputs : node.kind === "chart" ? [] : node.outputs).map((t) => {
-          const rows = project.nodes.find((n) => n.outputs.includes(t))?.rows[t];
-          return (
-            <Section
-              key={t}
-              className="out"
-              id={sec("output")}
-              title={node.kind === "export" ? "What gets exported" : node.outputs.length > 1 ? `Output · ${t}` : "Output"}
-              defaultOpen
-              meta={rows !== undefined ? `${rows.toLocaleString("en-US")} rows` : "not built"}
-              actions={rows !== undefined ? <DownloadMenu table={t} /> : undefined}
-            >
-              <DataTable name={t} version={version} full pageSize={25} />
-            </Section>
-          );
-        })}
-        <Section className="code" id={sec("code")} title={node.kind === "sql" || node.kind === "python" ? "Code" : "File"} defaultOpen={node.kind === "sql" || node.kind === "python"} meta={node.id.split("/").pop()}>
-          <CodeSection node={node} full />
-        </Section>
-        {node.kind !== "chart" && (
-          <Section id={sec("log")} title="Run log">
-            <RunLog node={node} />
-          </Section>
-        )}
+      {(node.doc && node.doc !== nodeTitle(node)) || node.problems.length ? (
+        <div className="node-notes">
+          {node.doc && node.doc !== nodeTitle(node) && <p className="doc">{node.doc}</p>}
+          {node.problems.map((p) => (
+            <div key={p} className="alert">
+              {p}
+            </div>
+          ))}
+        </div>
+      ) : null}
+      <div className="node-cols">
+        <div className="node-col nc-left">{left}</div>
+        <div className="node-col nc-right">
+          <VSplit
+            id={isCode ? "code-ai" : "settings-ai"}
+            ratio={60}
+            top={top}
+            bottom={{ key: "ai", min: 180, title: <b>Assistant</b>, meta: `about ${nodeTitle(node)}`, body: <Assistant key={node.id} project={project} prefill="" context={[node.id]} selected={node.id} embedded={nodeTitle(node)} thread={node.id} /> }}
+          />
+        </div>
       </div>
     </div>
   );

@@ -379,6 +379,76 @@ export function ExportSettings({ node, project }: { node: PNode; project: Projec
   );
 }
 
+export function SourceSettings({ node }: { node: PNode }) {
+  return (
+    <SettingsForm node={node}>
+      {(cfg, set) => {
+        const kind = cfg.kind ?? "excel";
+        return (
+          <>
+            <label className="field">
+              <span>Description</span>
+              <input value={cfg.description ?? ""} onChange={(e) => set("description", e.target.value)} />
+            </label>
+            <div className="field">
+              <span>File type</span>
+              <div className="seg" role="radiogroup" aria-label="File type">
+                {[
+                  ["excel", "Excel"],
+                  ["csv", "CSV"],
+                ].map(([k, l]) => (
+                  <button key={k} role="radio" aria-checked={kind === k} className={kind === k ? "on" : ""} onClick={() => set("kind", k)}>
+                    {l}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <label className="field">
+              <span>File, in the project folder</span>
+              <input className="mono" value={cfg.path ?? ""} placeholder={`data/${node.name}.${kind === "csv" ? "csv" : "xlsx"}`} onChange={(e) => set("path", e.target.value)} />
+            </label>
+            {kind === "excel" ? (
+              <div className="grid2">
+                <label className="field">
+                  <span>Sheet (name or number)</span>
+                  <input value={cfg.sheet ?? ""} placeholder="0 = first sheet" onChange={(e) => set("sheet", /^\d+$/.test(e.target.value) ? +e.target.value : e.target.value)} />
+                </label>
+                <label className="field">
+                  <span>Header on row</span>
+                  <input type="number" min={1} value={cfg.header_row ?? 1} onChange={(e) => set("header_row", +e.target.value)} />
+                </label>
+              </div>
+            ) : (
+              <div className="grid2">
+                <label className="field">
+                  <span>Separator</span>
+                  <input className="mono" value={cfg.sep ?? ","} onChange={(e) => set("sep", e.target.value)} />
+                </label>
+                <label className="field">
+                  <span>Decimal mark</span>
+                  <input className="mono" value={cfg.decimal ?? "."} onChange={(e) => set("decimal", e.target.value)} />
+                </label>
+                <label className="field">
+                  <span>Encoding</span>
+                  <input className="mono" value={cfg.encoding ?? "utf-8"} onChange={(e) => set("encoding", e.target.value)} />
+                </label>
+              </div>
+            )}
+          </>
+        );
+      }}
+    </SettingsForm>
+  );
+}
+
+/** The settings form for a source, chart or export node; null for code nodes. */
+export function NodeSettings({ node, project }: { node: PNode; project: ProjectData }) {
+  if (node.kind === "chart") return <ChartSettings node={node} project={project} />;
+  if (node.kind === "export") return <ExportSettings node={node} project={project} />;
+  if (node.kind === "source") return <SourceSettings node={node} />;
+  return null;
+}
+
 // ---------------------------------------------------------------- the panel
 
 function MoreMenu({ node, project, onClose, onSelect, onTemplate }: { node: PNode; project: ProjectData; onClose: () => void; onSelect: (id: string | null) => void; onTemplate: () => void }) {
@@ -580,9 +650,16 @@ export function Inspector({ node, project, running, onSelect }: { node: PNode; p
           <ParamsSection node={node} />
         </Section>
       )}
-      <Section id={sec("code")} title={node.kind === "sql" || node.kind === "python" ? "Code" : "File"} meta={node.id.split("/").pop()}>
-        <CodeSection node={node} />
-      </Section>
+      {node.kind === "source" && !node.uses && (
+        <Section id={sec("settings")} title="Source settings" defaultOpen meta={node.config?.path}>
+          <SourceSettings node={node} />
+        </Section>
+      )}
+      {(node.kind === "sql" || node.kind === "python") && (
+        <Section id={sec("code")} title="Code" meta={node.id.split("/").pop()}>
+          <CodeSection node={node} />
+        </Section>
+      )}
       {node.kind !== "chart" && (
         <Section
           id={sec("log")}

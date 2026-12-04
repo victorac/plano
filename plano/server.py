@@ -67,8 +67,16 @@ class ProjectCtx:
     def __init__(self, root: Path, provider):
         self.root = root
         self.state = RunState()
-        self.chat_lock = threading.Lock()
-        self.agent = Agent(lambda: Project(root), provider)
+        self.provider = provider
+        self.threads: dict[str, tuple[Agent, threading.Lock]] = {}
+
+    def thread(self, key: str | None) -> tuple[Agent, threading.Lock]:
+        """One conversation per scope: "project" (the canvas) or a node id (its page)."""
+        key = key or "project"
+        if key not in self.threads:
+            self.threads[key] = (Agent(lambda: Project(self.root), self.provider,
+                                       focus=None if key == "project" else key), threading.Lock())
+        return self.threads[key]
 
 
 def create_app(root: Path | None = None, provider=None) -> FastAPI:
@@ -313,9 +321,9 @@ def create_app(root: Path | None = None, provider=None) -> FastAPI:
 
     # assistant
     @app.get("/api/chat")
-    def chat_history():
-        ctx = cur()
-        return {"events": ctx.agent.transcript, "busy": ctx.chat_lock.locked()}
+    def chat_history(thread: str = "project"):
+        agent, lock = cur().thread(thread)
+        return {"events": agent.transcript, "busy": lock.locked()}
 
     @app.post("/api/chat")
     def chat(body: dict = Body(...)):
@@ -323,8 +331,7 @@ def create_app(root: Path | None = None, provider=None) -> FastAPI:
         ctx = body.get("context") or []
         if not text:
             raise HTTPException(400, "empty message")
-        pc = cur()
-        agent, chat_lock = pc.agent, pc.chat_lock
+        agent, chat_lock = cur().thread(body.get("thread"))
         if not chat_lock.acquire(blocking=False):
             raise HTTPException(409, "the assistant is still working")
         q: queue.Queue = queue.Queue()
@@ -346,9 +353,10 @@ def create_app(root: Path | None = None, provider=None) -> FastAPI:
         return StreamingResponse(stream(), media_type="application/x-ndjson")
 
     @app.delete("/api/chat")
-    def chat_reset():
-        cur().agent.reset()
-        cur().agent._provider = provider  # pick up llm settings changes
+    def chat_reset(thread: str = "project"):
+        agent, _ = cur().thread(thread)
+        agent.reset()
+        agent._provider = provider  # pick up llm settings changes
         return {"ok": True}
 
     # git
