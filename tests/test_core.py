@@ -1,0 +1,164 @@
+import json
+import os
+
+import pytest
+from fastapi.testclient import TestClient
+
+from plano import gitutil, proposals, scaffold
+from plano.agent import Agent, OpenAICompatible
+from plano.lake import Lake
+from plano.project import Project, parse_node
+from plano.runner import node_status, run
+from plano.server import create_app
+
+os.environ["PLANO_NO_UV"] = "1"  # run nodes with this interpreter (faster, no network)
+os.environ.setdefault("GIT_AUTHOR_NAME", "test")
+os.environ.setdefault("GIT_AUTHOR_EMAIL", "test@example.com")
+os.environ.setdefault("GIT_COMMITTER_NAME", "test")
+os.environ.setdefault("GIT_COMMITTER_EMAIL", "test@example.com")
+
+
+@pytest.fixture
+def proj(tmp_path):
+    root = tmp_path / "retail"
+    scaffold.init_example(root)
+    return Project(root)
+
+
+def test_parse_nodes():
+    n = parse_node("steps/a.sql", "-- Clean it\n-- inputs: x, y\n-- output: z\nselect 1")
+    assert (n.kind, n.inputs, n.outputs, n.doc) == ("sql", ["x", "y"], ["z"], "Clean it")
+    n = parse_node("steps/b.py", '"""Doc."""\ninputs = ["z"]\noutputs = ["w"]\ndef run(ctx): pass\n')
+    assert (n.kind, n.inputs, n.outputs, n.doc) == ("python", ["z"], ["w"], "Doc.")
+    assert parse_node("steps/c.py", "def (").error
+
+
+def test_graph(proj):
+    assert proj.order()[:2] == ["sources/vendas.yaml", "steps/clean_sales.sql"]
+    assert {"source": "steps/monthly.sql", "target": "steps/forecast.py", "table": "monthly"} in proj.edges()
+    assert not proj.problems()
+
+
+def test_run_and_staleness(proj):
+    lake = Lake(proj.lake_url)
+    rec = run(proj, lake)
+    assert rec["ok"], rec
+    tables = lake.manifest()["tables"]
+    assert tables["clean_sales"]["rows"] == 4 * 8 * 35  # stores x products x months; totals row dropped
+    assert set(node_status(proj, tables).values()) == {"fresh"}
+
+    (proj.root / "steps/monthly.sql").write_text((proj.root / "steps/monthly.sql").read_text() + "\n-- edited\n")
+    p2 = Project(proj.root)
+    st = node_status(p2, tables)
+    assert st["steps/monthly.sql"] == "stale" and st["steps/forecast.py"] == "stale"
+    assert st["steps/clean_sales.sql"] == "fresh"
+    rec = run(p2, lake)
+    # monthly reran, but its output didn't change (same content hash), so forecast is still up to date
+    assert [n for n, r in rec["nodes"].items() if r["status"] == "ok"] == ["steps/monthly.sql"]
+    assert rec["nodes"]["steps/forecast.py"]["status"] == "skipped"
+
+
+def test_error_blocks_downstream(proj):
+    (proj.root / "steps/monthly.sql").write_text("-- inputs: clean_sales\nselect nope from clean_sales")
+    rec = run(Project(proj.root), Lake(proj.lake_url))
+    assert rec["nodes"]["steps/monthly.sql"]["status"] == "error"
+    assert "nope" in rec["nodes"]["steps/monthly.sql"]["error"]
+    assert rec["nodes"]["steps/forecast.py"]["status"] == "blocked"
+
+
+def test_cloud_run_uses_snapshot(proj, tmp_path):
+    local = Lake(proj.lake_url)
+    run(proj, local)
+    cloud = Lake(f"file://{tmp_path / 'bucket'}")
+    assert local.copy_to(cloud) > 0
+    (proj.root / "data/vendas.xlsx").unlink()  # the cloud runner doesn't have the file
+    rec = run(Project(proj.root), cloud, force=True)
+    assert rec["ok"]
+    assert rec["nodes"]["sources/vendas.yaml"]["status"] == "skipped"
+    assert rec["nodes"]["steps/forecast.py"]["status"] == "ok"
+
+
+def test_proposal_accept_commits(proj):
+    prop = proposals.create(proj, "Add top products", [
+        {"path": "steps/top.sql", "content": "-- inputs: clean_sales\nselect product, sum(units) u from clean_sales group by 1"}])
+    s = proposals.summary(proj, prop)
+    assert s["proposed"][0]["change"] == "add" and s["proposed"][0]["inputs"] == ["clean_sales"]
+    assert "+-- inputs: clean_sales" in proposals.diff(prop)[0]["diff"]
+    head = proposals.accept(proj, prop["id"])
+    assert head and gitutil.log(proj.root)[0]["message"] == "Add top products"
+    assert (proj.root / "steps/top.sql").exists() and not proposals.pending(proj)
+    with pytest.raises(ValueError):
+        proposals.create(proj, "x", [{"path": "../evil.py", "content": ""}])
+
+
+class Scripted:
+    """A fake provider that replays tool calls, then answers."""
+
+    def __init__(self, turns):
+        self.turns, self.seen = list(turns), []
+
+    def complete(self, system, messages, tools):
+        self.seen.append(messages[-1])
+        return self.turns.pop(0)
+
+
+def test_agent_tries_and_proposes(proj):
+    run(proj, Lake(proj.lake_url))
+    sql = "-- Units per product\n-- inputs: clean_sales\nselect product, sum(units) as units from clean_sales group by 1"
+    fake = Scripted([
+        [{"type": "tool_use", "id": "1", "name": "describe_table", "input": {"name": "clean_sales"}}],
+        [{"type": "tool_use", "id": "2", "name": "try_node", "input": {"path": "steps/by_product.sql", "content": sql}}],
+        [{"type": "tool_use", "id": "3", "name": "propose_changes",
+          "input": {"message": "Add units per product", "files": [{"path": "steps/by_product.sql", "content": sql}]}}],
+        [{"type": "text", "text": "Proposed a by_product node."}],
+    ])
+    agent = Agent(lambda: Project(proj.root), fake)
+    events = list(agent.send("units per product?"))
+    kinds = [e["type"] for e in events]
+    assert kinds == ["user", "tool", "tool", "try", "tool", "proposal", "assistant", "done"]
+    tried = json.loads(fake.seen[2]["content"][0]["content"])
+    assert tried["ok"] and tried["outputs"]["by_product"]["total"] == 8
+    assert proposals.pending(Project(proj.root))[0]["message"] == "Add units per product"
+
+
+def test_openai_message_conversion():
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "look"},
+                                              {"type": "tool_use", "id": "c1", "name": "list_nodes", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "[]"}]}]
+    out = OpenAICompatible._messages("sys", msgs)
+    assert [m["role"] for m in out] == ["system", "user", "assistant", "tool"]
+    assert out[2]["tool_calls"][0]["function"]["name"] == "list_nodes"
+
+
+def test_server(proj):
+    c = TestClient(create_app(proj.root, provider=Scripted([[{"type": "text", "text": "hello"}]])))
+    p = c.get("/api/project").json()
+    assert {n["state"] for n in p["nodes"]} == {"new"} and len(p["edges"]) == 5
+    assert c.post("/api/run", json={}).status_code == 403  # no X-Plano header
+    h = {"X-Plano": "1"}
+    assert c.post("/api/run", json={}, headers=h).json()["ok"]
+    for _ in range(200):
+        if not c.get("/api/run").json()["active"]:
+            break
+        __import__("time").sleep(0.05)
+    assert c.get("/api/run").json()["last"]["ok"]
+    assert c.get("/api/tables/monthly").json()["total"] == 4 * 3 * 35
+    v = c.get("/api/views/sales_forecast").json()
+    assert v["spec"]["mark"] == "line" and v["rows"]
+    lines = [json.loads(x) for x in c.post("/api/chat", json={"message": "hi"}, headers=h).text.splitlines()]
+    assert [e["type"] for e in lines] == ["user", "assistant", "done"]
+    r = c.post("/api/nodes", json={"kind": "sql", "name": "my step", "inputs": ["monthly"]}, headers=h)
+    assert r.json()["id"] == "steps/my_step.sql"
+    assert any(n["id"] == "steps/my_step.sql" for n in c.get("/api/project").json()["nodes"])
+    assert c.get("/api/project", headers={"host": "evil.com"}).status_code == 403
+
+
+def test_edit_inputs():
+    from plano.project import edit_inputs
+    sql = "-- Doc\n-- inputs: a\n-- output: x\nselect 1"
+    assert parse_node("steps/x.sql", edit_inputs("steps/x.sql", sql, add="b")).inputs == ["a", "b"]
+    assert parse_node("steps/x.sql", edit_inputs("steps/x.sql", sql, remove="a")).inputs == []
+    py = 'inputs = ["a"]\noutputs = ["y"]\ndef run(ctx): pass\n'
+    assert parse_node("steps/y.py", edit_inputs("steps/y.py", py, add="b")).inputs == ["a", "b"]
+    assert parse_node("views/v.yaml", edit_inputs("views/v.yaml", "title: T\n", add="a")).inputs == ["a"]

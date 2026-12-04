@@ -1,0 +1,315 @@
+"""The local server behind the canvas: project, runs, tables, assistant, Git."""
+
+import json
+import queue
+import threading
+from pathlib import Path
+
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import gitutil, proposals, runner
+from .agent import Agent
+from .data import Tables
+from .lake import Lake
+from .project import Project, edit_inputs, is_node_path, parse_node
+
+WEB_DIST = Path(__file__).with_name("web_dist")
+
+NEW_NODE = {
+    "sql": "-- {doc}\n-- inputs: {inputs}\n-- output: {name}\nselect *\nfrom {first}\n",
+    "python": '"""{doc}"""\n\ninputs = {inputs_list}\noutputs = ["{name}"]\n\n\ndef run(ctx):\n    df = ctx.read("{first}")\n    return df\n',
+    "view": "title: {doc}\ntable: {first}\nmark: table\n",
+    "source": "description: {doc}\nkind: excel\npath: data/{name}.xlsx\nsheet: 0\nheader_row: 1\n",
+}
+
+
+class RunState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = False
+        self.events: list[dict] = []
+        self.last: dict | None = None
+
+
+def create_app(root: Path, provider=None) -> FastAPI:
+    root = Path(root).resolve()
+    app = FastAPI(title="Plano", docs_url="/api/docs", openapi_url="/api/openapi.json")
+    state = RunState()
+
+    def project() -> Project:
+        return Project(root)
+
+    agent = Agent(project, provider)
+    chat_lock = threading.Lock()
+
+    @app.middleware("http")
+    async def local_only(request, call_next):
+        # This server can run code, so only the Plano UI itself may call it: the Host must be
+        # local (no DNS rebinding) and changes need a custom header (other sites can't send one
+        # without a CORS preflight, which this server never allows).
+        host = (request.headers.get("host") or "").rsplit(":", 1)[0]
+        if host not in ("127.0.0.1", "localhost", "testserver"):
+            return JSONResponse({"detail": "forbidden host"}, status_code=403)
+        if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("x-plano") != "1":
+            return JSONResponse({"detail": "missing X-Plano header"}, status_code=403)
+        return await call_next(request)
+
+    def lake(p: Project | None = None) -> Lake:
+        return Lake((p or project()).lake_url)
+
+    def bad(e: Exception, code: int = 400):
+        raise HTTPException(code, f"{type(e).__name__}: {e}")
+
+    @app.get("/api/project")
+    def get_project():
+        p = project()
+        tables = lake(p).manifest()["tables"]
+        problems = p.problems()
+        status = runner.node_status(p, tables, problems)
+        last = (state.last or {}).get("nodes", {})
+        nodes = []
+        for n in p.nodes.values():
+            d = n.to_dict()
+            d.update(state=status.get(n.id), problems=problems.get(n.id, []),
+                     rows={o: tables[o]["rows"] for o in n.outputs if o in tables},
+                     last_run={k: v for k, v in last.get(n.id, {}).items() if k != "log"} or None)
+            nodes.append(d)
+        return {
+            "name": p.name, "root": str(p.root), "lake": p.lake_url,
+            "cloud_lake": (p.config.get("cloud") or {}).get("lake"),
+            "llm": {k: v for k, v in (p.config.get("llm") or {}).items() if "key" not in k},
+            "nodes": nodes, "edges": p.edges(), "layout": p.layout(),
+            "proposals": [proposals.summary(p, x) for x in proposals.pending(p)],
+            "git": gitutil.status(p.root), "running": state.active,
+        }
+
+    @app.put("/api/layout")
+    def put_layout(layout: dict = Body(...)):
+        project().save_layout(layout)
+        return {"ok": True}
+
+    @app.get("/api/file")
+    def get_file(path: str):
+        p = project()
+        try:
+            f = p.safe_path(path)
+            return {"path": path, "content": f.read_text() if f.exists() else None}
+        except Exception as e:
+            bad(e)
+
+    @app.put("/api/file")
+    def put_file(body: dict = Body(...)):
+        """The user's own edit of a node file (committed with /api/git/commit)."""
+        p = project()
+        try:
+            rel = proposals.check_path(p, body["path"])
+            f = p.safe_path(rel)
+            if body.get("content") is None:
+                f.unlink(missing_ok=True)
+            else:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(body["content"])
+            return {"ok": True}
+        except Exception as e:
+            bad(e)
+
+    @app.post("/api/nodes")
+    def new_node(body: dict = Body(...)):
+        """Create a node file from a template: {kind, name, inputs, doc}."""
+        p = project()
+        kind, name = body["kind"], body["name"].strip().lower().replace(" ", "_").replace("-", "_")
+        inputs = [i for i in body.get("inputs", []) if i]
+        rel = {"sql": f"steps/{name}.sql", "python": f"steps/{name}.py", "view": f"views/{name}.yaml",
+               "source": f"sources/{name}.yaml"}[kind]
+        if (p.root / rel).exists():
+            raise HTTPException(409, f"{rel} already exists")
+        text = NEW_NODE[kind].format(doc=body.get("doc") or name.replace("_", " ").capitalize(), name=name,
+                                     inputs=", ".join(inputs), inputs_list=json.dumps(inputs),
+                                     first=inputs[0] if inputs else "some_table")
+        (p.root / rel).parent.mkdir(exist_ok=True)
+        (p.root / rel).write_text(text)
+        return {"id": rel}
+
+    @app.post("/api/connect")
+    def connect(body: dict = Body(...)):
+        """Draw or delete an edge: {target, table, remove?} edits the target node's inputs."""
+        p = project()
+        try:
+            rel = proposals.check_path(p, body["target"])
+            f = p.safe_path(rel)
+            kw = {"remove": body["table"]} if body.get("remove") else {"add": body["table"]}
+            f.write_text(edit_inputs(rel, f.read_text(), **kw))
+            return {"ok": True}
+        except Exception as e:
+            bad(e)
+
+    # tables and views
+    @app.get("/api/tables/{name}")
+    def table(name: str, limit: int = 100):
+        try:
+            return Tables(lake()).preview(name, limit)
+        except KeyError as e:
+            bad(e, 404)
+
+    @app.post("/api/query")
+    def query(body: dict = Body(...)):
+        try:
+            return Tables(lake()).query(body["sql"], int(body.get("limit", 1000)))
+        except Exception as e:
+            bad(e)
+
+    @app.get("/api/views/{name}")
+    def view(name: str):
+        p = project()
+        node = p.nodes.get(f"views/{name}.yaml")
+        if node is None:
+            raise HTTPException(404, "no such view")
+        cfg = node.config
+        t = Tables(lake(p))
+        try:
+            if cfg.get("mark", "table") != "table" and cfg.get("sum"):
+                keys = [k for k in (cfg.get("x"), cfg.get("color"), cfg.get("fx")) if k]
+                k = ", ".join(f'"{c}"' for c in keys)
+                data = t.query(f'select {k}, sum("{cfg["y"]}") as "{cfg["y"]}" from "{cfg["table"]}" group by all order by {k}')
+            else:
+                data = t.query(f'select * from "{cfg["table"]}"', int(cfg.get("limit", 5000)))
+        except Exception as e:
+            return {"spec": cfg, "error": str(e)}
+        return {"spec": cfg, **data}
+
+    # runs
+    @app.post("/api/run")
+    def start_run(body: dict = Body(default={})):
+        with state.lock:
+            if state.active:
+                raise HTTPException(409, "a run is already in progress")
+            state.active, state.events = True, []
+
+        def work():
+            try:
+                state.last = runner.run(project(), lake(), body.get("nodes") or None, bool(body.get("force")),
+                                        on_event=state.events.append)
+            except Exception as e:
+                state.events.append({"type": "run_finished", "ok": False, "error": str(e)})
+            finally:
+                state.active = False
+
+        threading.Thread(target=work, daemon=True).start()
+        return {"ok": True}
+
+    @app.get("/api/run")
+    def run_status():
+        return {"active": state.active, "events": state.events, "last": state.last}
+
+    @app.get("/api/runs")
+    def runs():
+        lk = lake()
+        ids = sorted((k for k in lk.list("runs/") if k.endswith(".json")), reverse=True)[:30]
+        out = []
+        for k in ids:
+            r = lk.read_json(k) or {}
+            out.append({k2: r.get(k2) for k2 in ("id", "started", "finished", "ok", "commit", "lake")}
+                       | {"nodes": {n: v.get("status") for n, v in r.get("nodes", {}).items()}})
+        return out
+
+    @app.get("/api/node-log")
+    def node_log(node: str):
+        last = (state.last or {}).get("nodes", {}).get(node)
+        return last or {}
+
+    # proposals
+    @app.get("/api/proposals/{pid}")
+    def get_proposal(pid: str):
+        p = project()
+        try:
+            prop = proposals.get(p, pid)
+        except KeyError:
+            raise HTTPException(404, "no such proposal")
+        return {**proposals.summary(p, prop), "files": proposals.diff(prop)}
+
+    @app.post("/api/proposals/{pid}/accept")
+    def accept(pid: str):
+        try:
+            return {"commit": proposals.accept(project(), pid)}
+        except Exception as e:
+            bad(e, 409)
+
+    @app.post("/api/proposals/{pid}/reject")
+    def reject(pid: str):
+        proposals.reject(project(), pid)
+        return {"ok": True}
+
+    # assistant
+    @app.get("/api/chat")
+    def chat_history():
+        return {"events": agent.transcript, "busy": chat_lock.locked()}
+
+    @app.post("/api/chat")
+    def chat(body: dict = Body(...)):
+        text = (body.get("message") or "").strip()
+        if not text:
+            raise HTTPException(400, "empty message")
+        if not chat_lock.acquire(blocking=False):
+            raise HTTPException(409, "the assistant is still working")
+        q: queue.Queue = queue.Queue()
+
+        def work():
+            try:
+                for ev in agent.send(text):
+                    q.put(ev)
+            finally:
+                chat_lock.release()
+                q.put(None)
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def stream():
+            while (ev := q.get()) is not None:
+                yield json.dumps(ev, default=str) + "\n"
+
+        return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+    @app.delete("/api/chat")
+    def chat_reset():
+        agent.reset()
+        agent._provider = provider  # pick up llm settings changes
+        return {"ok": True}
+
+    # git
+    @app.get("/api/git/log")
+    def git_log():
+        return gitutil.log(root)
+
+    @app.post("/api/git/commit")
+    def git_commit(body: dict = Body(...)):
+        try:
+            return {"commit": gitutil.commit(root, body.get("message") or "Update pipeline")}
+        except Exception as e:
+            bad(e)
+
+    @app.post("/api/lake/push")
+    def lake_push():
+        p = project()
+        url = (p.config.get("cloud") or {}).get("lake")
+        if not url:
+            raise HTTPException(400, "set cloud.lake in plano.yaml first")
+        try:
+            return {"copied": lake(p).copy_to(Lake(url)), "to": url}
+        except Exception as e:
+            bad(e)
+
+    # the built UI
+    if WEB_DIST.exists():
+        app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
+
+        @app.get("/{path:path}")
+        def spa(path: str):
+            f = WEB_DIST / path
+            return FileResponse(f if path and f.is_file() else WEB_DIST / "index.html")
+
+    return app
+
+
+__all__ = ["create_app", "is_node_path", "parse_node"]

@@ -1,0 +1,69 @@
+"""Read lake tables for the UI and the assistant (DuckDB over the current manifest)."""
+
+import json
+import math
+import re
+
+import duckdb
+import pandas as pd
+
+from .lake import Lake
+
+MAX_ROWS = 5000
+
+
+def rows(df: pd.DataFrame) -> dict:
+    data = json.loads(df.to_json(orient="split", date_format="iso", default_handler=str))
+    return {"columns": [{"name": c, "type": str(t)} for c, t in df.dtypes.items()], "rows": data["data"]}
+
+
+class Tables:
+    """A DuckDB connection with every lake table as a view (loaded on first use)."""
+
+    def __init__(self, lake: Lake):
+        self.lake = lake
+        self.tables = lake.manifest()["tables"]
+        self.con = duckdb.connect()
+        self._loaded: set[str] = set()
+
+    def _load(self, sql: str) -> None:
+        words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", sql))
+        for t in self.tables:
+            if t in words and t not in self._loaded:
+                self.con.register(t, self.lake.read_arrow(self.tables[t]["key"]))
+                self._loaded.add(t)
+
+    def query(self, sql: str, limit: int = MAX_ROWS) -> dict:
+        self._load(sql)
+        rel = self.con.sql(sql)
+        if rel is None:
+            raise ValueError("only queries that return rows are allowed")
+        df = rel.limit(limit + 1).df()
+        out = rows(df.head(limit))
+        out["truncated"] = len(df) > limit
+        return out
+
+    def preview(self, name: str, limit: int = 100) -> dict:
+        if name not in self.tables:
+            raise KeyError(f"no table '{name}' in the lake (run the node that produces it)")
+        out = self.query(f'select * from "{name}"', limit)
+        out["total"] = self.tables[name]["rows"]
+        return out
+
+    def describe(self, name: str, sample_rows: int = 20) -> dict:
+        """Schema, per-column statistics and (optionally) sample rows."""
+        if name not in self.tables:
+            raise KeyError(f"no table '{name}' in the lake")
+        self._load(name)
+        stats = self.con.sql(f'summarize "{name}"').df()
+        cols = []
+        for r in stats.to_dict(orient="records"):
+            c = {k: r[k] for k in ("column_name", "column_type", "min", "max", "approx_unique", "null_percentage")}
+            if r.get("avg") is not None and not (isinstance(r["avg"], float) and math.isnan(r["avg"])):
+                c["avg"] = r["avg"]
+            cols.append({k: (str(v) if not isinstance(v, (int, float, str, type(None))) else v) for k, v in c.items()})
+        out = {"table": name, "rows": self.tables[name]["rows"], "produced_by": self.tables[name].get("node"),
+               "columns": cols}
+        if sample_rows:
+            out["sample"] = self.query(f'select * from "{name}" using sample {int(sample_rows)} rows', sample_rows)["rows"]
+        return out
