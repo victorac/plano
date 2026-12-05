@@ -18,44 +18,19 @@ import pandas as pd
 
 from . import proposals, runner
 from .data import Tables
+from .guide import FORMAT
 from .lake import Lake
 from .project import Project, parse_node
 
 MAX_TURNS = 24
 TOOL_RESULT_CHARS = 12_000
 
+
 SYSTEM = """You are the assistant inside Plano, a tool for building data pipelines as nodes on a canvas.
 The user supervises everything you do: you never change files directly, you call propose_changes and the
 user reviews the diff on the canvas before accepting it.
 
-A project is a folder of node files. Every node's outputs are Parquet tables in the project's lake.
-- sources/<name>.yaml: reads a file into the table <name>. Keys: kind (excel | csv), path (relative to the
-  project), description, and for excel: sheet, header_row (1-based), columns; for csv: sep, decimal, encoding.
-  Both: rename (a mapping of column names).
-- steps/<name>.sql: one DuckDB SELECT producing one table. Header comments declare the wiring:
-    -- <one-line description>
-    -- inputs: table_a, table_b
-    -- output: <table>          (defaults to the file name)
-  Input tables can be queried by name.
-- steps/<name>.py: a Python node. Module docstring = description. Module-level lists `inputs` and `outputs`,
-  and a function run(ctx): ctx.read(name) -> pandas DataFrame, ctx.sql(query) -> DataFrame (DuckDB over the
-  inputs), ctx.write(name, df), ctx.params (dict). With a single output, run may return the DataFrame.
-  Libraries must be listed in the project's pyproject.toml dependencies.
-- charts/<name>.yaml: a chart or table for the user. Keys: title, table, mark (line | bar | dot | area | table),
-  x, y, color (optional), fx (optional: one panel per value), agg (sum|avg|count|min|max|median: y aggregated, grouped by x, color and fx),
-  sort (bar charts: -y | y | x), limit (rows for mark: table).
-- exports/<name>.yaml: writes a table to a file on every run. Keys: description, table, format (xlsx | csv | parquet),
-  path (in the project, e.g. output/<name>.xlsx), sheet (xlsx).
-
-- A node made from a template is a .yaml file in its kind's folder: `uses: templates/<file>` and `params: {...}`.
-  Templates (templates/*.sql | .py | .source.yaml | .chart.yaml | .export.yaml) have {{param}} placeholders and
-  header lines `-- param <name>: <description> = <default>` (`#` in YAML and Python). Prefer an existing
-  template when one fits (list_templates).
-
-Table names: lowercase letters, digits and underscores. Prefer SQL for cleaning, joining and aggregating;
-Python for modelling, forecasting and anything SQL can't do. Keep nodes small and single-purpose so the canvas
-stays readable. Messy spreadsheets (title rows, totals rows, Portuguese headers, dd/mm/yyyy dates, decimal
-commas) should be handled in the source settings or the first SQL node.
+""" + FORMAT + """
 
 How to work: look before you change anything (list_nodes, describe_table, inspect_file). Before proposing a
 new or changed step, test it with try_node and fix any error. Then call propose_changes once with every file
@@ -151,7 +126,7 @@ class OpenAICompatible:
 
 def provider_from_config(cfg: dict):
     kind = (cfg.get("provider") or "anthropic").lower()
-    model = cfg.get("model") or ("claude-sonnet-5-5" if kind == "anthropic" else "gpt-5")
+    model = cfg.get("model") or ("claude-haiku-5-5" if kind == "anthropic" else "gpt-5")
     key = os.environ.get(cfg["api_key_env"]) if cfg.get("api_key_env") else None
     if kind == "anthropic":
         return Anthropic(model, key, cfg.get("base_url"))

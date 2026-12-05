@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import gitutil
+from . import gitutil, guide
 
 PYPROJECT = """[project]
 name = "{slug}"
@@ -25,7 +25,7 @@ cloud:
   lake: null        # e.g. s3://my-bucket/{slug}/
 llm:
   provider: anthropic   # anthropic | openai (any OpenAI-compatible API, incl. Ollama / LM Studio)
-  model: claude-sonnet-5-5
+  model: claude-haiku-5-5   # cheapest; claude-sonnet-5-5 for harder work
   # base_url: http://localhost:11434/v1   # for a local model
   sample_rows: 20       # rows the assistant may see per table; 0 = schema and statistics only
 params: {{}}
@@ -45,7 +45,23 @@ def init(root: Path, name: str | None = None) -> None:
     (root / "plano.yaml").write_text(PLANO_YAML.format(name=name, slug=slug))
     (root / "pyproject.toml").write_text(PYPROJECT.format(slug=slug))
     (root / ".gitignore").write_text(GITIGNORE)
+    write_agent_docs(root)
     gitutil.init(root)
+
+
+def write_agent_docs(root: Path, overwrite: bool = False) -> str:
+    """AGENTS.md (read by most coding agents) and a CLAUDE.md that imports it."""
+    done = []
+    for name, text in (("AGENTS.md", guide.AGENTS_MD), ("CLAUDE.md", guide.CLAUDE_MD)):
+        p = root / name
+        if p.exists() and (not overwrite or (name == "CLAUDE.md" and "@AGENTS.md" in p.read_text())):
+            continue
+        if p.exists() and name == "CLAUDE.md":
+            p.write_text("@AGENTS.md\n\n" + p.read_text())   # keep the user's own notes
+        else:
+            p.write_text(text)
+        done.append(name)
+    return f"wrote {', '.join(done)}" if done else "AGENTS.md and CLAUDE.md are up to date"
 
 
 # The retail example: a monthly sales export as a Brazilian retailer would keep it.

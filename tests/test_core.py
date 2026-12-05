@@ -307,3 +307,27 @@ def test_chart_aggregation_and_clean_settings(proj):
     assert "{{table}}" in r["text"] and not (proj.root / "templates/monthly_tpl.sql").exists()
     r = c.post("/api/templates/save", json={"node": "steps/monthly.sql", "name": "monthly_raw", "param": False, "dry": True}).json()
     assert "{{table}}" not in r["text"] and r["params"] == []
+
+
+def test_agent_docs_and_cli(tmp_path, capsys):
+    from plano import cli
+    root = tmp_path / "p"
+    cli.main(["init", str(root), "--example", "retail"])
+    assert (root / "CLAUDE.md").read_text().startswith("@AGENTS.md")
+    assert "plano check" in (root / "AGENTS.md").read_text()
+    (root / "CLAUDE.md").write_text("my notes\n")
+    cli.main(["agents", str(root)])
+    assert (root / "CLAUDE.md").read_text() == "@AGENTS.md\n\nmy notes\n"
+    try:
+        cli.main(["run", "--path", str(root)])
+    except SystemExit as e:
+        assert e.code == 0
+    capsys.readouterr()
+    cli.main(["query", "select count(*) as n from monthly", "--path", str(root)])
+    assert "n" in capsys.readouterr().out
+    (root / "steps" / "bad.sql").write_text("-- inputs: nope\nselect * from nope\n")
+    try:
+        cli.main(["check", str(root)])
+    except SystemExit as e:
+        assert e.code == 1
+    assert "not produced by any node" in capsys.readouterr().out

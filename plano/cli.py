@@ -1,11 +1,13 @@
-"""plano: home (default) | init | open | run | status | lake push/pull"""
+"""plano: home (default) | init | open | run | check | tables | describe | query | agents | lake push/pull"""
 
 import argparse
+import json
 import sys
 import webbrowser
 from pathlib import Path
 
-from . import scaffold
+from . import guide, scaffold
+from .data import Tables
 from .lake import Lake
 from .project import Project
 from .runner import node_status, run
@@ -20,6 +22,12 @@ def _cloud_lake(project: Project, url: str | None) -> Lake:
     if not url:
         sys.exit("no cloud lake: set cloud.lake in plano.yaml or pass --to")
     return Lake(url)
+
+
+def _print_rows(cols: list[str], rows: list[list]) -> None:
+    import pandas as pd
+    with pd.option_context("display.max_columns", None, "display.width", 200, "display.max_colwidth", 40):
+        print(pd.DataFrame(rows, columns=cols).to_string(index=False))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -43,9 +51,28 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("nodes", nargs="*", help="node ids, e.g. steps/forecast.py")
     p.add_argument("--path", default=".")
     p.add_argument("--force", action="store_true", help="rerun even if up to date")
+    p.add_argument("--only", action="store_true", help="run just the given nodes, not their upstream")
+    p.add_argument("--downstream", action="store_true", help="also rerun the nodes that read them")
     p.add_argument("--lake", help="lake URL (default: the project's)")
 
-    p = sub.add_parser("status", help="show each node's state")
+    for name, hlp in (("check", "each node's state, with wiring and syntax problems"), ("status", "same as check")):
+        p = sub.add_parser(name, help=hlp)
+        p.add_argument("path", nargs="?", default=".")
+
+    p = sub.add_parser("tables", help="tables in the lake, with row counts and columns")
+    p.add_argument("--path", default=".")
+
+    p = sub.add_parser("describe", help="a table's columns, statistics and sample rows")
+    p.add_argument("table")
+    p.add_argument("--path", default=".")
+    p.add_argument("--rows", type=int, default=10, help="sample rows (0 for none)")
+
+    p = sub.add_parser("query", help="a read-only DuckDB query over the lake tables")
+    p.add_argument("sql")
+    p.add_argument("--path", default=".")
+    p.add_argument("--limit", type=int, default=50)
+
+    p = sub.add_parser("agents", help="write AGENTS.md and CLAUDE.md, so coding agents know how the project works")
     p.add_argument("path", nargs="?", default=".")
 
     p = sub.add_parser("lake", help="copy the lake to or from the cloud lake")
@@ -91,14 +118,48 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"  {e['status']:8} {e['node']}  {extra}")
                 if e.get("error"):
                     print("    " + e["error"].strip().replace("\n", "\n    "))
-        rec = run(project, _lake(project, a.lake), a.nodes or None, a.force, on_event=show)
+        rec = run(project, _lake(project, a.lake), a.nodes or None, a.force, on_event=show,
+                  only=a.only, downstream=a.downstream)
         print(f"run {rec['id']}: {'ok' if rec['ok'] else 'failed'}")
         sys.exit(0 if rec["ok"] else 1)
-    elif a.cmd == "status":
+    elif a.cmd in ("check", "status"):
         project = Project(a.path)
-        st = node_status(project, _lake(project, None).manifest()["tables"])
+        problems = project.problems()
+        st = node_status(project, _lake(project, None).manifest()["tables"], problems)
+        bad = 0
         for nid in project.order():
-            print(f"  {st[nid]:6} {nid}")
+            n = project.nodes[nid]
+            ins = f"  <- {', '.join(n.inputs)}" if n.inputs else ""
+            print(f"  {st[nid]:6} {nid}{ins}")
+            for msg in ([n.error] if n.error else []) + problems.get(nid, []):
+                bad += 1
+                print("         ! " + str(msg).strip().replace("\n", "\n           "))
+        print(f"{len(project.nodes)} nodes, {bad} problem{'s' if bad != 1 else ''}")
+        sys.exit(1 if bad else 0)
+    elif a.cmd == "tables":
+        project = Project(a.path)
+        for t, v in sorted(_lake(project, None).manifest()["tables"].items()):
+            cols = ", ".join(c["name"] if isinstance(c, dict) else str(c) for c in v.get("columns", []))
+            print(f"  {t}  ({v['rows']} rows, from {v.get('node')})\n      {cols}")
+    elif a.cmd in ("describe", "query"):
+        project = Project(a.path)
+        tb = Tables(_lake(project, None))
+        try:
+            out = tb.describe(a.table, a.rows) if a.cmd == "describe" else tb.query(a.sql, a.limit)
+        except Exception as e:
+            sys.exit(f"{type(e).__name__}: {e}")
+        if a.cmd == "describe":
+            sample = out.pop("sample", None)
+            print(json.dumps(out, indent=1, default=str))
+            if sample:
+                print("sample:")
+                _print_rows([c["column_name"] for c in out["columns"]], sample)
+        else:
+            _print_rows([c["name"] for c in out["columns"]], out["rows"])
+            if out["truncated"]:
+                print(f"(first {a.limit} rows)")
+    elif a.cmd == "agents":
+        print(scaffold.write_agent_docs(Path(a.path), overwrite=True))
     elif a.cmd == "lake":
         project = Project(a.path)
         local, cloud = _lake(project, None), _cloud_lake(project, a.to)

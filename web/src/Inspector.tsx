@@ -19,6 +19,20 @@ export function useFile(path: string | null) {
     setSaved(null);
     reload();
   }, [path]);
+  // pick up edits made outside Plano (a coding agent, an editor), unless there are unsaved changes here
+  const cur = useRef({ text, saved });
+  cur.current = { text, saved };
+  useEffect(() => {
+    if (!path) return;
+    const t = setInterval(() => {
+      if (document.hidden || cur.current.text !== cur.current.saved) return;
+      api.get<{ content: string | null }>(`/api/file?path=${q(path)}`).then((r) => {
+        const c = cur.current;
+        if (c.text === c.saved && r.content !== c.saved) (setText(r.content), setSaved(r.content));
+      }, () => {});
+    }, 2500);
+    return () => clearInterval(t);
+  }, [path]);
   return { text, setText, saved, setSaved, reload, dirty: text !== saved };
 }
 

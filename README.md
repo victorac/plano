@@ -25,6 +25,24 @@ with `llm.provider: openai`) before starting Plano. For a local model, point
 `llm.base_url` in `plano.yaml` at any OpenAI-compatible server (Ollama,
 LM Studio) with `provider: openai`.
 
+## Work on a project with a coding agent
+
+A project is plain text files, so any coding agent can work on it directly with
+your own subscription: Claude Code, Codex, Gemini CLI, Cursor. Every new project
+has an `AGENTS.md` (and a `CLAUDE.md` that imports it) explaining how nodes work;
+`plano agents` adds them to an older project. Open the project folder in your
+agent, and keep `plano open` running: the canvas shows the agent's edits as they land.
+
+The agent checks its work with Plano's commands, so put `plano` on the PATH:
+
+```sh
+uv tool install --editable .     # from this checkout
+plano check                      # nodes, their state, wiring and syntax problems
+plano run steps/clean.sql        # run a node (and what it needs)
+plano describe clean_sales       # columns, statistics, sample rows
+plano query "select ..."         # read-only DuckDB over the lake
+```
+
 ## How a project looks
 
 ```
