@@ -168,12 +168,29 @@ def _clip(obj) -> str:
 
 
 class Agent:
-    def __init__(self, load_project: Callable[[], Project], provider=None, focus: str | None = None):
+    def __init__(self, load_project: Callable[[], Project], provider=None, focus: str | None = None,
+                 path: Path | None = None):
         self.load_project = load_project
         self.focus = focus  # a node id: this conversation is about that node
+        self.path = path    # where the conversation is kept between runs of Plano
         self._provider = provider
         self.messages: list[dict] = []   # model conversation (Anthropic block format)
         self.transcript: list[dict] = []  # what the UI shows
+        if path and path.exists():
+            try:
+                saved = json.loads(path.read_text())
+                self.messages, self.transcript = saved.get("messages", []), saved.get("transcript", [])
+            except (ValueError, OSError):
+                pass  # an unreadable file: start afresh rather than fail
+
+    def save(self) -> None:
+        if not self.path:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"focus": self.focus, "messages": self.messages, "transcript": self.transcript},
+                                  default=str))
+        tmp.replace(self.path)
 
     @property
     def provider(self):
@@ -183,6 +200,8 @@ class Agent:
 
     def reset(self) -> None:
         self.messages, self.transcript = [], []
+        if self.path:
+            self.path.unlink(missing_ok=True)
 
     # tools
     def _tool(self, name: str, args: dict) -> tuple[object, dict | None]:
@@ -294,4 +313,5 @@ class Agent:
             ev = {"type": "error", "text": f"{type(e).__name__}: {e}"}
             self.transcript.append(ev)
             yield ev
+        self.save()
         yield {"type": "done"}

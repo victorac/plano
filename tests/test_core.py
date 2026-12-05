@@ -159,6 +159,12 @@ def test_server(proj):
     # each node page has its own conversation, apart from the project's
     assert c.get("/api/chat?thread=steps/monthly.sql").json()["events"] == []
     assert len(c.get("/api/chat").json()["events"]) == 2
+    # conversations are kept in .plano/chats and come back after a restart
+    assert (proj.root / ".plano/chats/project.json").exists()
+    c2 = TestClient(create_app(proj.root))
+    assert len(c2.get("/api/chat").json()["events"]) == 2
+    c2.delete("/api/chat", headers=h)
+    assert not (proj.root / ".plano/chats/project.json").exists()
     r = c.post("/api/nodes", json={"kind": "sql", "name": "my step", "inputs": ["monthly"]}, headers=h)
     assert r.json()["id"] == "steps/my_step.sql"
     assert any(n["id"] == "steps/my_step.sql" for n in c.get("/api/project").json()["nodes"])

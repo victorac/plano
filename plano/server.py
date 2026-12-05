@@ -62,6 +62,11 @@ class RunState:
         self.last: dict | None = None
 
 
+def chat_path(root: Path, key: str) -> Path:
+    """Where a conversation is kept: .plano/chats/project.json, or one file per node id."""
+    return root / ".plano" / "chats" / (key.replace("/", "__") + ".json")
+
+
 class ProjectCtx:
     """What the server keeps per open project: its run, assistant and chat lock."""
     def __init__(self, root: Path, provider):
@@ -75,7 +80,8 @@ class ProjectCtx:
         key = key or "project"
         if key not in self.threads:
             self.threads[key] = (Agent(lambda: Project(self.root), self.provider,
-                                       focus=None if key == "project" else key), threading.Lock())
+                                       focus=None if key == "project" else key,
+                                       path=chat_path(self.root, key)), threading.Lock())
         return self.threads[key]
 
 
@@ -198,7 +204,13 @@ def create_app(root: Path | None = None, provider=None) -> FastAPI:
         if body["id"] not in p.nodes:
             raise HTTPException(404, "no such node")
         try:
-            return {"id": rename_node(p, body["id"], body["name"])}
+            new = rename_node(p, body["id"], body["name"])
+            # the node's conversation follows it
+            old_chat = chat_path(p.root, body["id"])
+            if old_chat.exists():
+                old_chat.replace(chat_path(p.root, new))
+            cur().threads.pop(body["id"], None)
+            return {"id": new}
         except Exception as e:
             bad(e)
 
