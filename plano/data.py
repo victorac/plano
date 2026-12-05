@@ -95,3 +95,15 @@ class Tables:
                         "nulls": str(r["null_percentage"]), "min": None if r["min"] is None else str(r["min"]),
                         "max": None if r["max"] is None else str(r["max"])})
         return out
+
+
+def inspect_file(path, rows: int = 15) -> dict:
+    """The raw top of a spreadsheet (every sheet, no header parsing) or a text file, to choose source settings."""
+    from pathlib import Path
+    p = Path(path)
+    if p.suffix.lower() in (".xlsx", ".xlsm", ".xls"):
+        sheets = pd.read_excel(p, sheet_name=None, header=None, nrows=rows or 1)
+        return {s: {"columns": df.shape[1], "top_rows": df.head(rows).astype(str).values.tolist() if rows else "hidden"}
+                for s, df in sheets.items()}
+    lines = p.read_text(errors="replace").splitlines()[:rows]
+    return {"top_lines": lines if rows else "hidden"}

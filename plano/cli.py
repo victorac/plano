@@ -1,4 +1,4 @@
-"""plano: home (default) | init | open | run | check | tables | describe | query | agents | lake push/pull"""
+"""plano: home (default) | init | open | run | check | tables | describe | query | inspect | agents | lake push/pull"""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ import webbrowser
 from pathlib import Path
 
 from . import guide, scaffold
-from .data import Tables
+from .data import Tables, inspect_file
 from .lake import Lake
 from .project import Project
 from .runner import node_status, run
@@ -71,6 +71,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("sql")
     p.add_argument("--path", default=".")
     p.add_argument("--limit", type=int, default=50)
+
+    p = sub.add_parser("inspect", help="the raw top of a spreadsheet or CSV (every sheet), to choose source settings")
+    p.add_argument("file")
+    p.add_argument("--rows", type=int, default=15)
 
     p = sub.add_parser("agents", help="write AGENTS.md and CLAUDE.md, so coding agents know how the project works")
     p.add_argument("path", nargs="?", default=".")
@@ -158,6 +162,15 @@ def main(argv: list[str] | None = None) -> None:
             _print_rows([c["name"] for c in out["columns"]], out["rows"])
             if out["truncated"]:
                 print(f"(first {a.limit} rows)")
+    elif a.cmd == "inspect":
+        out = inspect_file(Path(a.file), a.rows)
+        for sheet, v in out.items():
+            if sheet == "top_lines":
+                print("\n".join(v))
+                continue
+            print(f"sheet {sheet!r} ({v['columns']} columns):")
+            for i, r in enumerate(v["top_rows"], 1):
+                print(f"  {i:>3} | " + " | ".join("" if str(x) in ("nan", "None") else str(x) for x in r))
     elif a.cmd == "agents":
         print(scaffold.write_agent_docs(Path(a.path), overwrite=True))
     elif a.cmd == "lake":

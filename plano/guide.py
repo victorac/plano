@@ -48,13 +48,16 @@ Run these from this folder. They need the `plano` command on the PATH (from a Pl
 - `plano run [node ...]`: run stale nodes, or the given ones and their upstream (ids like `steps/clean.sql`).
   `--only` runs just the given nodes; `--downstream` also reruns everything that reads them; `--force` ignores
   saved results.
+- `plano inspect <file>`: the raw top rows of a spreadsheet (every sheet, numbered rows) or CSV, to choose
+  a source's sheet, header_row and parsing.
 - `plano tables`: the tables in the lake, with row counts and columns.
 - `plano describe <table>`: a table's columns, statistics and sample rows.
 - `plano query "select ..."`: a read-only DuckDB query over the lake tables (by name).
 
 ## How to work
 
-- Look before you change anything: `plano check`, `plano describe`, and the raw files under `data/`.
+- Look before you change anything: `plano check`, `plano describe`, and `plano inspect` for
+  new files under `data/`.
 - After writing or changing a step, run it (`plano run <id>`) and fix any error before moving on.
 - Keep each node small and single-purpose; prefer SQL, and use Python only where SQL can't do the job.
 - Leave `.lake/` and `.plano/` alone: Plano manages them.

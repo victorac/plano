@@ -325,6 +325,8 @@ def test_agent_docs_and_cli(tmp_path, capsys):
     capsys.readouterr()
     cli.main(["query", "select count(*) as n from monthly", "--path", str(root)])
     assert "n" in capsys.readouterr().out
+    cli.main(["inspect", str(root / "data" / "vendas.xlsx"), "--rows", "4"])
+    assert "sheet" in capsys.readouterr().out
     (root / "steps" / "bad.sql").write_text("-- inputs: nope\nselect * from nope\n")
     try:
         cli.main(["check", str(root)])

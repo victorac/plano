@@ -17,7 +17,7 @@ from typing import Callable, Iterator
 import pandas as pd
 
 from . import proposals, runner
-from .data import Tables
+from .data import Tables, inspect_file
 from .guide import FORMAT
 from .lake import Lake
 from .project import Project, parse_node
@@ -196,14 +196,8 @@ class Agent:
             return sorted(p.relative_to(project.root).as_posix() for p in project.root.rglob("*")
                           if p.is_file() and not skip & set(p.relative_to(project.root).parts)), None
         if name == "inspect_file":
-            p = project.safe_path(args["path"])
             n = min(int(args.get("rows", 15)), max(sample, 5)) if sample else 0
-            if p.suffix.lower() in (".xlsx", ".xlsm", ".xls"):
-                sheets = pd.read_excel(p, sheet_name=None, header=None, nrows=n or 1)
-                return {s: {"columns": df.shape[1], "top_rows": df.head(n).astype(str).values.tolist() if n else "hidden (sample_rows: 0)"}
-                        for s, df in sheets.items()}, None
-            lines = p.read_text(errors="replace").splitlines()[:n]
-            return {"top_lines": lines if n else "hidden (sample_rows: 0)"}, None
+            return inspect_file(project.safe_path(args["path"]), n), None
         if name == "list_tables":
             return {t: {"rows": v["rows"], "columns": v["columns"], "node": v.get("node")} for t, v in tables.items()}, None
         if name == "describe_table":
